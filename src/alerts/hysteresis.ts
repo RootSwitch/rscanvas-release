@@ -6,7 +6,7 @@
 // value oscillating half a degree either side of a threshold crosses cleanly
 // for two scans, clears, crosses back for two scans, raises again, and every
 // one of those is an email. Measured on a real estate 2026-08-18: one sensor
-// at 45.85C against warn 45 - MPC4 Temp: Composite - CLEARED FIVE TIMES IN 73
+// at 45.85C against warn 45 - a Temp: Composite - CLEARED FIVE TIMES IN 73
 // MINUTES, with its sibling sensor doing the same beside it.
 //
 // The rule is a BAND below the threshold that the value must fall through

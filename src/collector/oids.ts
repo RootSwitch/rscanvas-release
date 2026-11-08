@@ -155,7 +155,7 @@ export const IF_NOISE = new RegExp('^(' + [
  * scheduler) clones every adapter it binds: the clone is named
  * "<adapter>-<component>-NNNN", reports the adapter's real ethernet type,
  * speed and connector, and carries live counters - the handoff called
- * these ghosts more convincing than the miniports, and DC-2 proved it
+ * these ghosts more convincing than the miniports, and one DC proved it
  * with eighteen of them tracked (2026-08-27). The component name is the
  * only tell, it sits mid-string, and ifDescr truncates at 64 chars - so
  * these match the component prefix, which survives the truncation
@@ -210,7 +210,7 @@ export function defaultTracked(
     connectorPresent: number | null,
 ): boolean {
     if (ifType === null || !DEFAULT_TRACKED_IFTYPES.has(ifType)) return false;
-    // BOTH names, because the two agents split the truth (DC-2, 2026-08-27):
+    // BOTH names, because the two agents split the truth (a DC, 2026-08-27):
     // the stock Microsoft service puts "ethernet_32774" in ifName and the
     // human name in ifDescr, so a pattern tested against ifName alone never
     // fired on the one service the Windows patterns were written for. Linux

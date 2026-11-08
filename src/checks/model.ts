@@ -492,7 +492,7 @@ export function parseCheckName(raw: unknown, fallback: string): { ok: true; name
 export function defaultCheckName(kind: CheckKind, def: CheckDef): string {
     if (kind === 'path-tput') {
         const d = def as ThroughputCheckDef;
-        return `Throughput to ${d.host ?? 'this device'}`;
+        return `Bandwidth to ${d.host ?? 'this device'}`;
     }
     if (kind === 'path-voice') {
         const d = def as VoiceCheckDef;
@@ -564,10 +564,10 @@ function parseThroughputDef(raw: Record<string, unknown>): { ok: true; def: Thro
     // Hourly by default: the operator's own practice.
     const intervalS = int(raw.intervalS, 3600);
     if (intervalS === null || intervalS < THROUGHPUT_INTERVAL_FLOOR_S || intervalS > CHECK_INTERVAL_CEILING_S) {
-        return { ok: false, detail: `a throughput test's interval is whole seconds from ${THROUGHPUT_INTERVAL_FLOOR_S} to ${CHECK_INTERVAL_CEILING_S}` };
+        return { ok: false, detail: `a bandwidth test's interval is whole seconds from ${THROUGHPUT_INTERVAL_FLOOR_S} to ${CHECK_INTERVAL_CEILING_S}` };
     }
     const durationS = int(raw.durationS, 10);
-    if (durationS === null || durationS < 5 || durationS > 30) return { ok: false, detail: 'a throughput call lasts 5 to 30 seconds' };
+    if (durationS === null || durationS < 5 || durationS > 30) return { ok: false, detail: "a bandwidth test's call lasts 5 to 30 seconds" };
     const port = int(raw.port, IPERF3_PORT);
     if (port === null || port < 1 || port > 65535) return { ok: false, detail: 'the port is 1 to 65535' };
     const mode = raw.mode === undefined || raw.mode === null || raw.mode === '' ? 'headroom' : raw.mode;
@@ -626,7 +626,7 @@ export function throughputFits(tests: ReadonlyArray<{ durationS: number; interva
     if (perHour <= THROUGHPUT_BUDGET * 3600) return { ok: true, share };
     return {
         ok: false,
-        detail: `throughput tests run one at a time, and these ${tests.length} would need ${Math.round(perHour)} s of every hour `
+        detail: `bandwidth tests run one at a time, and these ${tests.length} would need ${Math.round(perHour)} s of every hour `
             + `- more than the ${Math.round(THROUGHPUT_BUDGET * 3600)} s they may take. Run them less often or shorter.`,
     };
 }

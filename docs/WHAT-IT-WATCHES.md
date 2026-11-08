@@ -1,8 +1,8 @@
 # What RSCanvas watches, and what can alert
 
 Everything RSCanvas collects or tests, the values it keeps, the alerts each can
-raise and their shipped defaults, as of 0.1.0-alpha.13 (what alpha.13
-added is marked "alpha.13"). Thresholds are changed
+raise and their shipped defaults, as of 0.1.0-beta.1, which watches what
+alpha.13 did (what alpha.13 added is marked "alpha.13"). Thresholds are changed
 per sensor, per kind on one device, or per kind everywhere - from a sensor
 card's cog, a port's gear, or the Thresholds list on System - and an override
 always beats the default.
@@ -110,7 +110,7 @@ Each runs on its own interval from RSCanvas and is attached to a device.
 | **Web** (http/https) | answer, status code (expected codes configurable), response time, certificate days left; optionally a keyword present or absent, or one JSON field's value | **down** (no answer, refused, DNS, TLS problems, unexpected status) crit; **content** (answered, assertion failed) crit; **response time** warn 2 s, crit 5 s, on two slow runs in a row; **certificate** warn 14 days, crit 7 | all on |
 | **TCP** | whether a port accepts a connection, and how fast | **down** crit; **response time** warn 2 s, crit 5 s, on two slow runs in a row | all on |
 | **Voice** (to a responder) | loss, jitter each way, MOS | **no answer** warn; **loss** warn 1%, crit 3%; **jitter** warn 30 ms, crit 50 ms; **MOS** warn 3.6, crit 3.1 (low is bad) - on the worse direction | all on |
-| **Throughput** (iperf3, to a responder) | Mb/s each way | **no answer** warn; **rate** (low is bad) on the slower direction | rate: none until you set one |
+| **Bandwidth** (iperf3, to a responder) | Mb/s each way | **no answer** warn; **rate** (low is bad) on the slower direction | rate: none until you set one |
 
 A check whose device is down freezes with it; a check with no recent run, or
 whose prober failed, freezes rather than reading as up.
@@ -162,7 +162,7 @@ These are not alerts; they shape them.
   because somebody wrote it on purpose. One that is off when the device is
   added raises a stopped-fan alert at once, unless its name says GPU;
   exclude it on its card if it is built to stop.
-- **No default for fan, power, voltage or throughput**: only you know what
+- **No default for fan, power, voltage or bandwidth**: only you know what
   those should read, so they alert once you set a level.
 - **A device too slow for its size has its sensors read a stretch at a
   time** (alpha.13). One poll ends at 60 seconds, its interfaces read first; a sensor
@@ -170,3 +170,7 @@ These are not alerts; they shape them.
   it, every few polls. A device past 2,000 interfaces or 500 sensors has the
   rest left unwatched, and its add says so.
 - **Temperature thresholds ship off**; change from normal is on in their place.
+- **A link that drops and comes back between two polls is not seen** by
+  the interface alerts, which judge the state each poll finds: a port down
+  for three seconds between them raises nothing. A switch that sends syslog names every drop in its own log, so a rule on its
+  "link down" line, limited to that switch (section 7), catches each one.

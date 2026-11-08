@@ -247,7 +247,7 @@ export async function discoverSensors(
         ]);
         // THE CORE-DUP RULE, ported 2026-08-27 after the cross-reference
         // against the suite found the fork tracking exactly TWICE the temp
-        // sensors on every Intel box (MPCs 8 vs 4, SuperServer 28 vs 17):
+        // sensors on every Intel box (mini PCs 8 vs 4, a rack server 28 vs 17):
         // when a "Package id N" sensor exists, the per-core clones carry the
         // same die temperature with less meaning, so they are discovered
         // but untracked - visible, one click to enable, not driving the

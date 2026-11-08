@@ -9,21 +9,38 @@
 
 interface Dials {
     width: number; height: number; gap: number; pad: number;
-    minh: number; scale: number; fcols: number; iconH?: number;
+    minh: number; scale: number; fcols: number; iconH?: number; iconSide?: number;
 }
-interface WallShape { status?: string | null; fields?: Record<string, unknown>; alerts?: number }
+interface LayoutDials extends Omit<Dials, 'scale'> { scale: number | 'auto'; pinCols?: number }
+interface Worst { kind: string; sev?: string; value?: number; unit?: string }
+interface WallShape {
+    status?: string | null; fields?: Record<string, unknown>; alerts?: number;
+    worst?: Worst; since?: string; transient?: boolean;
+}
+type Lines = number | { f: number; w: number };
 const {
-    clampNum, PREF_SPEC, fmtAge, chooseCols, wallHeightNeeded,
-    visibleFields, tileLineCount, pickFcols, fitAxis, themeRoster, shuffled, nextShift, shownFields,
+    clampNum, PREF_SPEC, fmtAge, fmtSince, chooseCols, chooseLayout, wallHeightNeeded, AUTO_SCALE_MAX,
+    visibleFields, tileLineCount, alertLine, statusLine, fmtAlertValue, fmtWallBps, fmtWallMbps, shortHardware, TEXT_CAP,
+    pickFcols, fitAxis, themeRoster, shuffled, nextShift, shownFields,
 } = await import('../public/wall-logic.js' as string) as {
+    fmtSince: (ms: number) => string;
+    chooseLayout: (sectionLines: Lines[][], dials: LayoutDials, prev?: { cols: number; scale: number }) => { cols: number; scale: number };
+    AUTO_SCALE_MAX: number;
+    alertLine: (shape: WallShape) => { text: string; sev: string } | null;
+    statusLine: (shape: WallShape, now?: number) => string | null;
+    fmtAlertValue: (value: unknown, unit: string) => string;
+    fmtWallBps: (bps: unknown) => string;
+    fmtWallMbps: (mbps: unknown) => string;
+    shortHardware: (raw: unknown) => string;
+    TEXT_CAP: number;
     clampNum: (raw: unknown, lo: number, hi: number, def: number) => number;
     shownFields: (allowed: string[], shownDefault: string[] | null, hide: Set<string>, show: Set<string>) => string[];
     PREF_SPEC: Record<string, { def: unknown; parse: (v: string) => unknown }>;
     fmtAge: (ms: number) => string;
-    chooseCols: (sectionLines: number[][], dials: Dials, prevCols?: number) => number;
-    wallHeightNeeded: (sectionLines: number[][], cols: number, dials: Dials) => number;
+    chooseCols: (sectionLines: Lines[][], dials: Dials | LayoutDials, prevCols?: number) => number;
+    wallHeightNeeded: (sectionLines: Lines[][], cols: number, dials: Dials | LayoutDials) => number;
     visibleFields: (shape: WallShape, declared: string[], blanks: string) => string[];
-    tileLineCount: (shape: WallShape, declared: string[], blanks: string) => number;
+    tileLineCount: (shape: WallShape, declared: string[], blanks: string) => { f: number; w: number };
     pickFcols: (textFieldCount: number) => number;
     fitAxis: (los: number[], his: number[]) => { lo: number; hi: number };
     themeRoster: (spec: string, themes: Record<string, { group?: string }>) => string[];
@@ -99,10 +116,19 @@ console.log('\nvisibleFields / tileLineCount - what a tile really contains:');
     eq('blanks:show keeps the slot',
         visibleFields(up, declared, 'show'), ['cpu', 'mem', 'ping']);
     const down: WallShape = { status: 'down', fields: {} };
-    eq('a not-up device keeps every blank - the blanks ARE the message (slice 37)',
-        visibleFields(down, declared, 'auto'), ['cpu', 'mem', 'ping']);
-    eq('the alert count line is a real row', tileLineCount({ ...up, alerts: 2 }, declared, 'auto'), 3);
-    eq('and no alerts adds nothing', tileLineCount(up, declared, 'auto'), 2);
+    // 2026-10-31: slice 37's blanks became one status line ("down 10d") -
+    // a ping-only printer no longer lists CPU, mem and GPU it never had.
+    eq('a not-up device shows no field slots - its status line says it',
+        visibleFields(down, declared, 'auto'), []);
+    eq('blanks:show keeps slots on UP devices only now', visibleFields(down, declared, 'show'), []);
+    eq('the alert line is a WIDE line, not a reading', tileLineCount({ ...up, alerts: 2 }, declared, 'auto'), { f: 2, w: 1 });
+    eq('and no alerts adds nothing', tileLineCount(up, declared, 'auto'), { f: 2, w: 0 });
+    eq('a value that is words is a line of its own, not a reading (2026-10-31)',
+        tileLineCount({ status: 'up', fields: { cpu: 3, hardware: 'Intel Xeon E-2288G', topif: 'ethernet_32769' } }, ['cpu', 'hardware', 'topif'], 'auto'), { f: 1, w: 2 });
+    eq('a down device with only its down alert is one wide line: the status',
+        tileLineCount({ ...down, alerts: 1, worst: { kind: 'device-down', sev: 'crit' } }, declared, 'auto'), { f: 0, w: 1 });
+    eq('a down device with more open is two: status and "+N more"',
+        tileLineCount({ ...down, alerts: 3, worst: { kind: 'device-down', sev: 'crit' } }, declared, 'auto'), { f: 0, w: 2 });
 }
 
 console.log('\npickFcols - the reading columns a value count deserves:');
@@ -184,9 +210,17 @@ const OP_DIALS: Dials = { ...DIALS, fcols: 2 };
     // THE DIALS REACH THE FIT - review client finding 7, closed. Doubling
     // the scale doubles tile heights, so fewer rows fit and more columns
     // are needed; minh floors every tile the same way.
-    eq('scale enters the arithmetic: bigger text needs more columns',
-        chooseCols([flat(40, 5)], { ...DIALS, scale: 2 })
-        > chooseCols([flat(40, 5)], DIALS), true);
+    // Since 2026-10-31 a tile's width limits grow with its text, so twice
+    // the size means taller tiles AND fewer, wider readable columns.
+    eq('scale enters the arithmetic: bigger text makes taller tiles',
+        wallHeightNeeded([flat(40, 5)], 6, { ...DIALS, scale: 2 })
+        > wallHeightNeeded([flat(40, 5)], 6, DIALS), true);
+    eq('and wider ones: the most readable columns halve at twice the size',
+        chooseCols([flat(1550, 3)], { ...DIALS, scale: 2 }), 6);
+    eq('the padding and a top icon grow with the text',
+        wallHeightNeeded([flat(1, 0)], 1, { ...DIALS, scale: 2, iconH: 44 })
+            - wallHeightNeeded([flat(1, 0)], 1, { ...DIALS, scale: 1, iconH: 44 }),
+        wallHeightNeeded([flat(1, 0)], 1, { ...DIALS, scale: 2 }) - wallHeightNeeded([flat(1, 0)], 1, DIALS) + 44);
     eq('minh floors the tile height',
         wallHeightNeeded([flat(4, 1)], 1, { ...DIALS, minh: 300 }) >= 4 * 300, true);
     eq('gap is counted between rows, not after the last',
@@ -194,6 +228,12 @@ const OP_DIALS: Dials = { ...DIALS, fcols: 2 };
             - wallHeightNeeded([flat(3, 3)], 1, { ...DIALS, gap: 0 }), 200);
     // A top-positioned icon is a height spend the fit must know about -
     // one icon's worth per tile row, none when it sits beside the readings.
+    // An icon beside the readings spans the body: a tile is never shorter
+    // than it (2026-10-31 - nine sections scrolled 16px at a fitting size).
+    eq('an icon beside the readings floors a short tile at its own height',
+        Math.round((wallHeightNeeded([flat(1, 1)], 1, { ...DIALS, iconSide: 40 } as Dials) - wallHeightNeeded([flat(1, 1)], 1, DIALS)) * 10) / 10, 23.1);
+    eq('and changes nothing for a tile taller than its icon',
+        wallHeightNeeded([flat(1, 4)], 1, { ...DIALS, iconSide: 40 } as Dials), wallHeightNeeded([flat(1, 4)], 1, DIALS));
     eq('a top icon spends its height on every row of tiles',
         wallHeightNeeded([flat(3, 3)], 1, { ...DIALS, iconH: 44 })
             - wallHeightNeeded([flat(3, 3)], 1, DIALS), 3 * 44);
@@ -222,8 +262,14 @@ const OP_DIALS: Dials = { ...DIALS, fcols: 2 };
 
 console.log('\nPREF_SPEC - every dial clamps, every enum falls back:');
 {
-    eq('scale clamps its ceiling', PREF_SPEC.scale!.parse('9999'), 220);
+    eq('scale defaults to auto - the wall fits its screen (2026-10-31)', PREF_SPEC.scale!.def, 'auto');
+    eq('auto passes through', PREF_SPEC.scale!.parse('auto'), 'auto');
+    eq('scale clamps its ceiling at auto\'s own 300%', PREF_SPEC.scale!.parse('9999'), 300);
     eq('scale clamps its floor', PREF_SPEC.scale!.parse('1'), 60);
+    eq('an old URL\'s 100 is still a size set by hand', PREF_SPEC.scale!.parse('100'), 100);
+    eq('align defaults to the compact block', PREF_SPEC.align!.def, 'center');
+    eq('split is still there for a URL that asks', PREF_SPEC.align!.parse('split'), 'split');
+    eq('bars are off unless asked for', [PREF_SPEC.bars!.def, PREF_SPEC.bars!.parse('on'), PREF_SPEC.bars!.parse('x')], ['off', 'on', 'off']);
     eq('garbage takes the default, never NaN', PREF_SPEC.gap!.parse('junk'), 8);
     eq('icon range matches the panel', PREF_SPEC.icon!.parse('200'), 96);
     eq('fcols is 1..3', PREF_SPEC.fcols!.parse('7'), 3);
@@ -233,7 +279,7 @@ console.log('\nPREF_SPEC - every dial clamps, every enum falls back:');
     eq('iconpos accepts top', PREF_SPEC.iconpos!.parse('top'), 'top');
     eq('iconpos garbage falls back to side - slice 32 stays the default look',
         PREF_SPEC.iconpos!.parse('weird'), 'side');
-    eq('an unknown align is split', PREF_SPEC.align!.parse('weird'), 'split');
+    eq('an unknown align is the compact default', PREF_SPEC.align!.parse('weird'), 'center');
     eq('an unknown only-mode shows all', PREF_SPEC.only!.parse('nothing'), 'all');
     eq('clampNum itself: NaN takes the default', clampNum('x', 0, 10, 4), 4);
 }
@@ -356,6 +402,97 @@ console.log('\nnextShift - where the wall jumps:');
         shownFields(allowed, ['cpu', 'address'], none, new Set(['hardware', 'address'])), ['cpu']);
     eq('an old wall URL with only hide still means what it meant',
         shownFields(allowed, null, new Set(['mem', 'temp']), none), ['stencil', 'cpu', 'gpu', 'ping']);
+}
+
+console.log('\nchooseLayout - the text size and the columns, chosen together (2026-10-31):');
+{
+    const LAYOUT: LayoutDials = { width: 2560, height: 1380, gap: 8, pad: 6, minh: 0, fcols: 1, scale: 'auto' };
+    // The demo's Server team board at 2560x1440: eleven servers in two
+    // sections of five and six, five readings each - 27% of the height in
+    // 12.5px type before this.
+    const TEAM = [flat(5, 5), flat(6, 5)];
+    const t = chooseLayout(TEAM, LAYOUT);
+    eq('a small board on a large screen is drawn past twice the old size', t.scale > 2, true);
+    if (wallHeightNeeded(TEAM, t.cols, { ...LAYOUT, scale: t.scale }) <= LAYOUT.height) {
+        ok(`and fits there: ${Math.round(t.scale * 100)}% in ${t.cols} columns`);
+    } else bad('the chosen size scrolls', t);
+    const small = chooseLayout(TEAM, { ...LAYOUT, width: 1920, height: 1020 });
+    eq('the same board on a smaller screen is drawn smaller', small.scale < t.scale, true);
+    // NOC: 38 devices in four sections, one to seven readings - it already
+    // filled 1080p at 100%, and should stay near it.
+    const NOC = [[3, 4, 1, 2, 1], [3, 4, 2, 1, 1, 1, 1, 2, 2], [3, 4, 4, 5, 4, 4, 4], [2, 2, 1, 2, 4, 5, 7, 5, 1, 5, 4, 5, 6, 5, 2, 4, 1]];
+    const noc = chooseLayout(NOC, { ...LAYOUT, width: 1920, height: 1020 });
+    eq('a board that already fills its screen stays near 100%', noc.scale >= 1 && noc.scale < 1.5, true);
+    if (wallHeightNeeded(NOC, noc.cols, { ...LAYOUT, width: 1920, height: 1020, scale: noc.scale }) <= 1020) ok('and fits');
+    else bad('NOC scrolls at its chosen size', noc);
+    eq('nothing fits at 100%: 100% and the column chooser\'s own fallback, scrolling',
+        chooseLayout([flat(1550, 3)], { ...LAYOUT, width: 1920, height: 1056 }), { scale: 1, cols: 12 });
+    eq('never past the ceiling: one tile on a 4K screen', chooseLayout([flat(1, 3)], { ...LAYOUT, width: 3840, height: 2100 }).scale, AUTO_SCALE_MAX);
+    // HYSTERESIS: the size on screen holds while it fits and the ideal has
+    // grown by no more than 15% - a reading arriving must not resize the wall.
+    const held = chooseLayout(TEAM, LAYOUT, { cols: 0, scale: Math.round((t.scale - 0.1) * 100) / 100 });
+    eq('a size 10% under the ideal is held', held.scale, Math.round((t.scale - 0.1) * 100) / 100);
+    eq('a size 50% under the ideal is not', chooseLayout(TEAM, LAYOUT, { cols: 0, scale: Math.round((t.scale - 0.5) * 100) / 100 }).scale, t.scale);
+    eq('a size that no longer fits is never held', chooseLayout(TEAM, LAYOUT, { cols: 0, scale: AUTO_SCALE_MAX + 1 }).scale, t.scale);
+    eq('a size set by hand is the old path, untouched',
+        chooseLayout(TEAM, { ...LAYOUT, scale: 1 }), { scale: 1, cols: chooseCols(TEAM, { ...LAYOUT, scale: 1 }) });
+    const pinned = chooseLayout(TEAM, { ...LAYOUT, pinCols: 2 });
+    eq('pinned columns keep their count, and the size still fits the screen', pinned.cols, 2);
+    if (wallHeightNeeded(TEAM, 2, { ...LAYOUT, scale: pinned.scale }) <= LAYOUT.height) ok(`at ${Math.round(pinned.scale * 100)}%`);
+    else bad('pinned columns scroll at the chosen size', pinned);
+}
+
+console.log('\nalertLine / statusLine - what a tile says is wrong:');
+{
+    eq('no alerts, no line', alertLine({ status: 'up', alerts: 0 }), null);
+    eq('the worst alert in a word, with its reading',
+        alertLine({ status: 'up', alerts: 1, worst: { kind: 'cpu', sev: 'crit', value: 97.4, unit: '%' } }), { text: 'CPU 97%', sev: 'crit' });
+    eq('and how many more', alertLine({ status: 'up', alerts: 3, worst: { kind: 'if-down', sev: 'crit' } }), { text: 'link down +2', sev: 'crit' });
+    eq('a reading the board withheld never arrives, so the word stands alone',
+        alertLine({ status: 'up', alerts: 1, worst: { kind: 'disk', sev: 'warn' } }), { text: 'disk', sev: 'warn' });
+    eq('an older server without the worst alert: the count, as before', alertLine({ status: 'up', alerts: 2 }), { text: '2 alerts', sev: 'warn' });
+    eq('an unknown kind is "alert", and an inherited name finds nothing',
+        [alertLine({ status: 'up', alerts: 1, worst: { kind: 'brand-new' } })?.text, alertLine({ status: 'up', alerts: 1, worst: { kind: 'constructor' } })?.text],
+        ['alert', 'alert']);
+    eq('a down device\'s own down alert is not repeated under "down"',
+        alertLine({ status: 'down', alerts: 1, worst: { kind: 'device-down', sev: 'crit' } }), null);
+    eq('the rest of its alerts are counted', alertLine({ status: 'down', alerts: 2, worst: { kind: 'device-down', sev: 'crit' } }), { text: '+1 more', sev: 'warn' });
+    const NOW = Date.parse('2026-10-31T12:00:00Z');
+    const ago = (h: number) => new Date(NOW - h * 3600_000).toISOString();
+    eq('an up device has no status line', statusLine({ status: 'up' }, NOW), null);
+    eq('down, and for how long', statusLine({ status: 'down', since: ago(10.5 * 24) }, NOW), 'down 10d');
+    eq('a transient device is off, not down', statusLine({ status: 'down', transient: true, since: ago(3) }, NOW), 'off 3h');
+    eq('down with no time known says down', statusLine({ status: 'down' }, NOW), 'down');
+    eq('pending and unknown say so', [statusLine({ status: 'pending' }, NOW), statusLine({ status: null }, NOW)],
+        ['pending first contact', 'no reading']);
+    eq('fmtSince: seconds, minutes, hours, then days past two',
+        [fmtSince(40_000), fmtSince(12 * 60_000), fmtSince(5 * 3600_000), fmtSince(47 * 3600_000), fmtSince(49 * 3600_000)],
+        ['40s', '12m', '5h', '47h', '2d']);
+    eq('fmtAlertValue: each unit as a tile writes it',
+        [fmtAlertValue(97.4, '%'), fmtAlertValue(12.34, 'pps'), fmtAlertValue(2510, 'ms'), fmtAlertValue(5.9, 'days'),
+            fmtAlertValue(48.4, 'Mb/s'), fmtAlertValue(null, '%'), fmtAlertValue(3.12, '')],
+        ['97%', '12.3/s', '2510 ms', '5d', '48 Mb/s', '', '3.1']);
+}
+
+console.log('\nlengths a tile can predict (2026-10-31, the operator\'s second wall note):');
+{
+    eq('a rate in whole numbers - no decimal coming and going around 10 Mb/s',
+        [fmtWallBps(7.4e6), fmtWallBps(9.6e6), fmtWallBps(12.3e6), fmtWallBps(158e3), fmtWallBps(340.4e6), fmtWallBps(512)],
+        ['7 Mb/s', '10 Mb/s', '12 Mb/s', '158 kb/s', '340 Mb/s', '512 b/s']);
+    eq('only Gb/s under ten keeps a decimal, so 1.4 is never "1"',
+        [fmtWallBps(1.4e9), fmtWallBps(999.6e6), fmtWallBps(12.2e9)], ['1.4 Gb/s', '1.0 Gb/s', '12 Gb/s']);
+    eq('never past eight characters, which the wall reserves', [fmtWallBps(999.4e6).length, fmtWallBps(9.94e9).length] , [8, 8]);
+    eq('nothing to say is empty, never "NaN"', [fmtWallBps(null), fmtWallBps('x'), fmtWallMbps(null)], ['', '', '']);
+    eq('the bandwidth test reads the same way', [fmtWallMbps(47.8), fmtWallMbps(478.2), fmtWallMbps(2400)], ['48 Mb/s', '478 Mb/s', '2.4 Gb/s']);
+    eq('processor names as a host reports them, short',
+        [shortHardware('AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx'), shortHardware('AMD Ryzen 7 6800H with Radeon Graphics'),
+            shortHardware('AMD Ryzen 9 7950X 16-Core Processor'), shortHardware('Intel(R) Xeon(R) E-2288G CPU @ 3.70GHz')],
+        ['AMD Ryzen 5 3500U', 'AMD Ryzen 7 6800H', 'AMD Ryzen 9 7950X', 'Intel Xeon E-2288G']);
+    eq('"CPU" goes only from the end, and a switch model passes untouched',
+        [shortHardware('QEMU Virtual CPU version 2.5+'), shortHardware('CRS326-24G-2S+'), shortHardware('Intel(R) Core(TM) i7-8700 CPU @ 3.20GHz')],
+        ['QEMU Virtual CPU version 2.5+', 'CRS326-24G-2S+', 'Intel Core i7-8700']);
+    eq('and every shortened name fits under the cap',
+        ['AMD Ryzen 5 3500U', 'AMD Ryzen 7 6800H', 'AMD Ryzen 9 7950X', 'Intel Xeon E-2288G', 'ethernet_32769'].every((n) => n.length <= TEXT_CAP), true);
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

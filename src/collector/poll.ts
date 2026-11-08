@@ -410,9 +410,9 @@ export async function pollDevice(
             // entities here; it also skipped every existing one of another
             // type, tracked or not, so ticking "track" on a Wi-Fi adapter
             // (ieee80211) or a tunnel saved the tick and read nothing. The
-            // operator's A17 and RSAlly Wi-Fi, tracked on 2026-09-22, and
-            // FW-1's three OpenVPN interfaces had never had one reading. An
-            // interface someone tracked is polled whatever its type.
+            // operator's two laptops' Wi-Fi, tracked on 2026-09-22, and the
+            // firewall's three OpenVPN interfaces had never had one reading.
+            // An interface someone tracked is polled whatever its type.
             const ofTrackedType = ifType !== null && DEFAULT_TRACKED_IFTYPES.has(ifType);
             if (!ofTrackedType && byIndex.get(idx)?.tracked !== true) continue;
 
@@ -517,7 +517,7 @@ export async function pollDevice(
             }
 
             // THE 32-BIT FALLBACK (slice 28), decided PER INTERFACE: one
-            // agent can serve ifHC for some rows and not others (RSAlly:
+            // agent can serve ifHC for some rows and not others (a laptop:
             // wired yes, Wi-Fi no), and the operator's Windows Server DCs
             // serve none at all. The flag is persistent state, because a
             // delta computed across a source flip is garbage - the flip
@@ -651,7 +651,7 @@ export async function pollDevice(
 
         // The device's response time is stored on its interface rows, so a
         // device with no tracked interface (a Wi-Fi-only laptop, the
-        // operator's A17) would lose its response-time chart with them. It
+        // operator's laptop) would lose its response-time chart with them. It
         // keeps ONE row per poll, on its first interface, carrying the
         // response time and no readings: no traffic or error history for an
         // interface nobody asked to watch.
@@ -928,7 +928,7 @@ export async function pollDevice(
                         // agents (the stock Windows service among them) answer
                         // a GET containing a vanished OID with an error-status
                         // for the whole PDU rather than a per-varbind
-                        // noSuchInstance - which is how the demo's DC-3 froze
+                        // noSuchInstance - which is how a DC froze
                         // cpu, mem AND fs at one shared timestamp when only
                         // the CPU pins had died. Retry one at a time and let
                         // the dead OID be the only blank; the extra round

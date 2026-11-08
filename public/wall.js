@@ -157,10 +157,12 @@ function startShifting() {
 let lastOkAt = 0;
 let lastError = '';
 let lastBoard = null;
-// The auto column count currently ON SCREEN, for chooseCols's hysteresis.
-// Per board: switching boards is a new wall, and holding the old board's
-// count against the new one's ideal would be hysteresis against nothing.
+// The auto column count and text size currently ON SCREEN, for
+// chooseLayout's hysteresis. Per board: switching boards is a new wall, and
+// holding the old board's choice against the new one's ideal would be
+// hysteresis against nothing.
 let lastAutoCols = 0;
+let lastAutoScale = 0;
 /**
  * How many devices the all-clear is an all-clear FOR, or null when the canvas
  * is showing tiles.
@@ -205,7 +207,8 @@ let allClear = null;
 // fitAxis shipped an operator-reported defect and was rewritten with still
 // zero tests. This file keeps the DOM, the fetch loop, and the state.
 import {
-    PREF_SPEC, clampNum, fmtAge, chooseCols, tileLineCount, visibleFields, shownFields,
+    PREF_SPEC, clampNum, fmtAge, chooseLayout, tileLineCount, visibleFields, shownFields, alertLine, statusLine,
+    fmtWallBps, fmtWallMbps, shortHardware, TEXT_CAP, TEXT_FIELDS,
     pickFcols, fitAxis, themeRoster, shuffled, nextShift,
 } from './wall-logic.js';
 
@@ -235,13 +238,16 @@ function applyPrefs() {
     w.style.setProperty('--gw-gap', `${prefs.gap}px`);
     w.style.setProperty('--gw-pad', `${prefs.pad}px`);
     w.style.setProperty('--gw-minh', `${prefs.minh}px`);
-    w.style.setProperty('--gw-scale', String(prefs.scale / 100));
+    // 'auto' resolves against the board and the screen (chooseLayout), so
+    // renderGrid sets the var then; a size set by hand applies here.
+    if (prefs.scale !== 'auto') w.style.setProperty('--gw-scale', String(prefs.scale / 100));
     w.style.setProperty('--gw-icon', `${prefs.icon}px`);
     // 'auto' resolves against the BOARD (its declared value count), so the
     // glance renderer owns this var - renderGrid sets the resolved number.
     // An explicit pin is board-independent and applies here like any dial.
     if (prefs.fcols !== 'auto') w.style.setProperty('--gw-fcols', String(prefs.fcols));
     document.getElementById('wall-canvas').classList.toggle('gwall-center', prefs.align === 'center');
+    document.getElementById('wall-canvas').classList.toggle('gbars', prefs.bars === 'on');
     // The band the burn-in shift moves within. Set before the render that
     // follows, because it narrows the canvas the column choice fits into.
     w.style.setProperty('--shift', `${prefs.shift}px`);
@@ -326,36 +332,52 @@ function renderAllClear() {
 // the grid stays a grid and a blank reads as "no reading", the roster's own
 // vocabulary.
 
+// Each field's tile label (short - the room is the tile's), its name in
+// words for the settings menu, the group the menu lists it under, and - for
+// a percentage - how much of a bar it fills (2026-10-31, IDEAS-2026-10-31-
+// WALL items 6 and 7). And its LENGTH, decided once rather than read off
+// the data (the operator, the same evening): a number's `template` is the
+// widest it can be, so the wall reserves that and a reading gaining a digit
+// moves nothing; a value that is words (wall-logic TEXT_FIELDS) takes a
+// line of its own, cut at TEXT_CAP characters and whole on hover - one
+// 45-character processor name had made a tile the width of the screen.
+// The menu used to list the tile labels alone: "top", "if", "fs", "vol"
+// said nothing to anyone who had not read this table.
 const FIELD_FMT = {
     // Slice 32: not a text line - gridTile draws it as artwork and skips it
     // in the line loop. Present here so the settings panel can list it by a
     // human name like every other field.
-    stencil: { label: 'type icon', fmt: (v) => String(v) },
-    address: { label: 'addr', fmt: (v) => String(v) },
-    hardware: { label: 'hw', fmt: (v) => String(v) },
-    cpu: { label: 'CPU', fmt: (v) => `${v}%` },
-    mem: { label: 'mem', fmt: (v) => `${v}%` },
+    stencil: { label: 'type icon', name: 'device icon', group: 'identity', fmt: (v) => String(v) },
+    address: { label: 'addr', name: 'address', group: 'identity', fmt: (v) => String(v) },
+    hardware: { label: 'hw', name: 'hardware model', group: 'identity', fmt: (v) => shortHardware(v) },
+    cpu: { label: 'CPU', name: 'processor load', group: 'health', template: '100%', fmt: (v) => `${v}%`, pct: (v) => Number(v) },
+    mem: { label: 'mem', name: 'memory used', group: 'health', template: '100%', fmt: (v) => `${v}%`, pct: (v) => Number(v) },
     // Every GPU's load on ONE line, busiest first (2026-10-24): a tile's
     // height is counted in lines, so two cards may not take two.
-    gpu: { label: 'GPU', fmt: (v) => fmtGpu(v) },
-    top: { label: 'top', fmt: (v) => fmtBps(v) },
-    topif: { label: 'if', fmt: (v) => String(v) },
-    fs: { label: 'fs', fmt: (v) => `${v}%` },
-    fsname: { label: 'vol', fmt: (v) => String(v) },
-    temp: { label: 'temp', fmt: (v) => `${v}C` },
-    errs: { label: 'errs', fmt: (v) => `${v}/s` },
-    uptime: { label: 'up', fmt: (v) => fmtDur(v) },
-    ping: { label: 'ping', fmt: (v) => `${v < 1 ? '<1' : v} ms` },
-    snmp: { label: 'snmp', fmt: (v) => `${v} ms` },
-    batt: { label: 'batt', fmt: (v) => `${v}%` },
-    runtime: { label: 'runtime', fmt: (v) => fmtDur(v) },
+    gpu: { label: 'GPU', name: 'GPU load, each card', group: 'health', fmt: (v) => fmtGpu(v),
+        pct: (v) => Math.max(...(Array.isArray(v) ? v : [v]).map(Number).filter(Number.isFinite)) },
+    fs: { label: 'fs', name: 'fullest disk, % used', group: 'health', template: '100%', fmt: (v) => `${v}%`, pct: (v) => Number(v) },
+    fsname: { label: 'vol', name: "fullest disk's name", group: 'health', fmt: (v) => String(v) },
+    temp: { label: 'temp', name: 'temperature', group: 'health', template: '000C', fmt: (v) => `${v}C` },
+    uptime: { label: 'up', name: 'time since restart', group: 'health', template: '000.0d', fmt: (v) => fmtDur(v) },
+    // "top" read as "top of what?" (the operator, 2026-10-31): it is the
+    // busiest port's traffic right now, and the tile says so.
+    top: { label: 'traffic', name: "busiest port's traffic", group: 'network', template: '000 Mb/s', fmt: (v) => fmtWallBps(v) },
+    topif: { label: 'if', name: "busiest port's name", group: 'network', fmt: (v) => String(v) },
+    errs: { label: 'errs', name: 'interface errors a second', group: 'network', template: '00.0/s', fmt: (v) => `${v}/s` },
+    ping: { label: 'ping', name: 'ping round trip', group: 'network', template: '000 ms', fmt: (v) => `${v < 1 ? '<1' : v} ms` },
+    snmp: { label: 'snmp', name: 'SNMP response time', group: 'network', template: '0000 ms', fmt: (v) => `${v} ms` },
+    batt: { label: 'batt', name: 'UPS battery', group: 'power', template: '100%', fmt: (v) => `${v}%`, pct: (v) => Number(v) },
+    runtime: { label: 'runtime', name: 'UPS runtime left', group: 'power', template: '00.0h', fmt: (v) => fmtDur(v) },
     // The device's service checks (2026-10-07): the worst MOS of its voice
     // tests, the slower direction of its bandwidth test, and its web and TCP
     // checks as ok of running - values, never a check's name.
-    mos: { label: 'MOS', fmt: (v) => Number(v).toFixed(2) },
-    bw: { label: 'bw', fmt: (v) => fmtMbps(v) },
-    svc: { label: 'svc', fmt: (v) => `${v.ok}/${v.n}` },
+    mos: { label: 'MOS', name: 'voice quality (MOS)', group: 'services', template: '0.00', fmt: (v) => Number(v).toFixed(2) },
+    bw: { label: 'bw', name: 'bandwidth test', group: 'services', template: '000 Mb/s', fmt: (v) => fmtWallMbps(v) },
+    svc: { label: 'svc', name: 'checks passing', group: 'services', template: '00/00', fmt: (v) => `${v.ok}/${v.n}` },
 };
+/** The settings menu's groups, in the order a person reads a device. */
+const FIELD_GROUPS = ['health', 'network', 'power', 'services', 'identity'];
 
 /** "87%", "87 / 12%" - each card's load, busiest first, up to four. */
 function fmtGpu(v) {
@@ -363,28 +385,6 @@ function fmtGpu(v) {
     if (loads.length === 0) return '';
     const shown = loads.slice(0, 4).map((n) => Math.round(n));
     return `${shown.join(' / ')}%${loads.length > 4 ? ` +${loads.length - 4}` : ''}`;
-}
-
-/** A rate on a card: whole numbers from 10 up, one decimal below - the
- *  busiest port's "13.6 Mb/s" lost its unit to the card's ellipsis while
- *  the bandwidth field beside it read "48 Mb/s" (2026-10-31, N1). */
-function cardRate(x, unit) {
-    return `${x >= 10 ? Math.round(x) : x.toFixed(1)} ${unit}`;
-}
-
-function fmtMbps(v) {
-    const n = Number(v);
-    if (!Number.isFinite(n)) return '';
-    return n >= 1000 ? cardRate(n / 1000, 'Gb/s') : cardRate(n, 'Mb/s');
-}
-
-function fmtBps(v) {
-    if (v === null || v === undefined || !Number.isFinite(Number(v))) return '';
-    const n = Number(v);
-    if (n >= 1e9) return cardRate(n / 1e9, 'Gb/s');
-    if (n >= 1e6) return cardRate(n / 1e6, 'Mb/s');
-    if (n >= 1e3) return `${Math.round(n / 1e3)} kb/s`;
-    return `${Math.round(n)} b/s`;
 }
 
 function fmtDur(s) {
@@ -593,11 +593,23 @@ function gridTile(s, declared) {
     // draws (the phantom-stencil-row and declared-maximum defects of the
     // 2026-09-01 layout investigation, both of which were this loop and the
     // old chooser disagreeing about tile contents).
-    for (const k of visibleFields(s, declared, prefs.blanks)) {
-        const raw = s.fields ? s.fields[k] : undefined;
+    // A device that is not up says so in one line instead of its readings
+    // (statusLine, 2026-10-31): "down 10d", "off 3h", "pending first
+    // contact". Slice 37's point - a dead device must not look like one
+    // with nothing to say - kept; its column of empty labels gone.
+    const status = statusLine(s);
+    if (status !== null) {
+        const st = document.createElement('span');
+        st.className = 'gstatus';
+        st.textContent = status;
+        lines.appendChild(st);
+    }
+    const shownKeys = visibleFields(s, declared, prefs.blanks);
+    const ordered = [...shownKeys.filter((k) => !TEXT_FIELDS.has(k)), ...shownKeys.filter((k) => TEXT_FIELDS.has(k))];
+    for (const k of ordered) {
+        const v = s.fields ? s.fields[k] : undefined;
         const line = document.createElement('span');
-        line.className = 'gfield';
-        const v = raw;
+        line.className = TEXT_FIELDS.has(k) ? 'gfield gtextline' : 'gfield';
         const name = document.createElement('span');
         name.className = 'gfname';
         name.textContent = FIELD_FMT[k].label;
@@ -605,13 +617,36 @@ function gridTile(s, declared) {
         const val = document.createElement('span');
         val.className = 'gfval';
         val.textContent = v === undefined || v === null ? '' : FIELD_FMT[k].fmt(v);
+        // A text value is cut at TEXT_CAP characters by the stylesheet
+        // (.gtext); the whole of it is on hover.
+        if (TEXT_FIELDS.has(k) && v !== undefined && v !== null) {
+            val.classList.add('gtext');
+            val.title = String(v);
+        }
+        // A reading whose alert is open wears the alert's colour (item 7):
+        // "CPU 97%" red, not the same as "CPU 3%" until the border changes.
+        // The server says which, from the device's open alerts, and only
+        // for fields this board allows.
+        const hot = s.hot && Object.hasOwn(s.hot, k) ? s.hot[k] : null;
+        if (hot === 'crit' || hot === 'warn') val.classList.add(`hot-${hot}`);
+        // The bar under a percentage, when this screen asked for bars.
+        if (prefs.bars === 'on' && FIELD_FMT[k].pct && v !== undefined && v !== null) {
+            const pct = FIELD_FMT[k].pct(v);
+            if (Number.isFinite(pct)) {
+                val.classList.add('gbar');
+                val.style.setProperty('--bar', `${Math.max(0, Math.min(100, pct))}%`);
+            }
+        }
         line.appendChild(val);
         lines.appendChild(line);
     }
-    if (Number(s.alerts) > 0) {
+    const alert = alertLine(s);
+    if (alert !== null) {
         const a = document.createElement('span');
-        a.className = 'count';
-        a.textContent = `${s.alerts} alert${Number(s.alerts) === 1 ? '' : 's'}`;
+        a.className = `count sev-${alert.sev}`;
+        // What is wrong, in a word, and how many more (item 5): "CPU 97%",
+        // "link down +1". The count alone said only that something was.
+        a.textContent = alert.text;
         // Slice 40b: into the BODY, not the tile. Appended to the tile it sat
         // below gbody and ate height from the bottom, so an alert tile's icon
         // centred 7px higher than every other tile's - measured, and the
@@ -621,6 +656,82 @@ function gridTile(s, declared) {
         body.appendChild(a);
     }
     return el;
+}
+
+/**
+ * THE WIDTH THIS BOARD'S TEXT NEEDS, at 100% (2026-10-31). The column
+ * chooser's floor was a constant tuned for three-letter labels and no icon;
+ * at a large size "traffic 122 Mb/s" beside an icon was cut to "122 ..." in
+ * a tile the constant called readable. So the wall measures its own words -
+ * with the page's real font, on a canvas - in the shape gridTile draws them:
+ * the compact block is a column of names and a column of values; split is
+ * one line at a time. The widest of the readings beside the icon, the name,
+ * the status line and the alert line is the floor; wall-logic scales it with
+ * the text. A name is counted to 300px at most: a very long name is cut
+ * rather than shrinking the whole wall to fit it.
+ */
+let measureCtx = null;
+function boardTextWidth(shapes, declared, fcols) {
+    if (measureCtx === null) measureCtx = document.createElement('canvas').getContext('2d');
+    const family = getComputedStyle($('wall')).fontFamily;
+    const width = (text, px, weight) => {
+        if (!measureCtx) return String(text).length * px * 0.6;
+        measureCtx.font = `${weight} ${px}px ${family}`;
+        return measureCtx.measureText(String(text)).width;
+    };
+    // Values are drawn in tabular figures (every digit as wide as the
+    // widest), which a canvas measures as proportional - so digits are
+    // measured as zeros, the usual tabular width; measured as written,
+    // NOC's "160 Mb/s" came out a few pixels short and seven values were cut.
+    const tab = (text) => width(String(text).replace(/[0-9]/g, '0'), 12.5, 400);
+    const cap = tab('0'.repeat(TEXT_CAP));
+    let names = 0, values = prefs.bars === 'on' ? 3.4 * 12.5 : 0, wide = 0, title = 0, gpus = 0, words = 0;
+    const seen = new Set();
+    for (const s of shapes) {
+        title = Math.max(title, Math.min(300, width(s.label ?? '', 16, 700)));
+        const st = statusLine(s);
+        if (st !== null) wide = Math.max(wide, width(st, 15, 700));
+        const al = alertLine(s);
+        if (al !== null) wide = Math.max(wide, width(al.text, 12, 600));
+        // (The status line sits with the readings, beside the icon; the
+        // alert line spans the whole body. Both are counted as wide: the
+        // icon's width is small beside either.)
+        for (const k of visibleFields(s, declared, prefs.blanks)) {
+            seen.add(k);
+            const v = s.fields ? s.fields[k] : undefined;
+            if (v === undefined || v === null) continue;
+            // A word value: its own line, as long as it is up to the cap.
+            if (TEXT_FIELDS.has(k)) words = Math.max(words, Math.min(cap, tab(FIELD_FMT[k].fmt(v))));
+            // A number past its template - a ping of 1200 ms, an uptime of
+            // 1000 days - widens the column rather than losing its unit to
+            // the edge. Rare by design: the template is the usual widest.
+            else values = Math.max(values, tab(FIELD_FMT[k].fmt(v)));
+            if (k === 'gpu') gpus = Math.max(gpus, Math.min(4, Array.isArray(v) ? v.length : 1));
+        }
+    }
+    for (const k of seen) {
+        names = Math.max(names, width(FIELD_FMT[k].label, 12.5, 400));
+        // A number: at least its template, whatever it reads now - so a
+        // rate crossing 10 or 100 changes its digits and nothing else.
+        if (FIELD_FMT[k].template) values = Math.max(values, tab(FIELD_FMT[k].template));
+    }
+    // The GPU line's length follows how many cards a device has, not their
+    // loads: "00 / 00%" for two.
+    if (gpus > 0) values = Math.max(values, tab(`${Array.from({ length: gpus }, () => '00').join(' / ')}%`));
+    names = Math.ceil(names);
+    values = Math.ceil(values) + 2;
+    const grid = prefs.align === 'center'
+        ? fcols * (names + 12 + values) + (fcols - 1) * 12
+        : fcols * (names + 8 + values) + (fcols - 1) * 16;
+    // A word line is a name and its words, across the readings.
+    const readings = Math.max(grid, words > 0 ? names + 12 + Math.ceil(words) : 0);
+    const icon = declared.includes('stencil') && prefs.iconpos !== 'top' ? prefs.icon + 8 : 0;
+    // Padding both sides (pad + 2 each), the border, and a few pixels so a
+    // value that measures exactly its column is not ellipsized by rounding.
+    return {
+        names, values,
+        tile: Math.ceil(2 * (prefs.pad + 2) + 2 + 6 + Math.max(title, icon + readings, wide)),
+    };
 }
 
 /**
@@ -727,32 +838,42 @@ function renderGrid(board) {
         : prefs.fcols;
     $('wall').style.setProperty('--gw-fcols', String(fcols));
 
-    let cols;
-    if (wanted >= 1) {
-        cols = Math.min(Math.floor(wanted), 48);
-        lastAutoCols = 0;   // pinned: hysteresis restarts when auto returns
-    } else {
-        // The REAL wall, handed to the chooser: per section, each tile's
-        // rendered line count - blanks:auto collapsed, the alert line in -
-        // so the fit is judged against what gridTile below will draw, with
-        // every dial fed through and the on-screen count held unless the
-        // ideal moves by two (a value arriving on one tile must not
-        // reorganize the other thirty-five).
-        const sectionLines = order.length > 0
-            ? order.map((key) => bySection.get(key).map((s) => tileLineCount(s, declared, prefs.blanks)))
-            : [shapes.map((s) => tileLineCount(s, declared, prefs.blanks))];
-        cols = chooseCols(sectionLines, {
-            width: canvas.clientWidth, height: canvas.clientHeight,
-            gap: prefs.gap, pad: prefs.pad, minh: prefs.minh,
-            scale: prefs.scale / 100, fcols,
-            // A top-positioned icon spends height on every tile that has
-            // one; 4px is its stacking margin. Beside the readings it
-            // spends width instead, which the per-column guards price in.
-            iconH: prefs.iconpos === 'top' && declared.includes('stencil')
-                ? prefs.icon + 4 : 0,
-        }, lastAutoCols);
-        lastAutoCols = cols;
-    }
+    // The REAL wall, handed to the chooser: per section, each tile's
+    // rendered lines - its readings (blanks:auto collapsed) and its wide
+    // lines (status, alerts) - so the fit is judged against what gridTile
+    // below will draw, with every dial fed through. Columns and text size
+    // are chosen together (chooseLayout, 2026-10-31): a pinned column
+    // count still lets an 'auto' size fit the screen, and the size on
+    // screen is held against a small move as the count is.
+    const pinned = wanted >= 1 ? Math.min(Math.floor(wanted), 48) : 0;
+    const measured = boardTextWidth(shapes, declared, fcols);
+    const textW = measured.tile;
+    // ONE block for every tile (2026-10-31): the name and value columns are
+    // the wall's, not each tile's, so every tile's readings - and the icon
+    // beside them - sit in the same place, and a value growing a digit
+    // cannot shift a block. Scaled with the text by the stylesheet's calc.
+    $('wall').style.setProperty('--gw-namecol', `calc(${measured.names}px * var(--gw-scale))`);
+    $('wall').style.setProperty('--gw-valcol', `calc(${measured.values}px * var(--gw-scale))`);
+    const sectionLines = order.length > 0
+        ? order.map((key) => bySection.get(key).map((s) => tileLineCount(s, declared, prefs.blanks)))
+        : [shapes.map((s) => tileLineCount(s, declared, prefs.blanks))];
+    const layout = chooseLayout(sectionLines, {
+        width: canvas.clientWidth, height: canvas.clientHeight,
+        gap: prefs.gap, pad: prefs.pad, minh: prefs.minh,
+        scale: prefs.scale === 'auto' ? 'auto' : prefs.scale / 100, fcols, pinCols: pinned, textW,
+        // A top-positioned icon spends height on every tile that has
+        // one; 4px is its stacking margin. Beside the readings it
+        // spends width instead, which the per-column guards price in.
+        iconH: prefs.iconpos === 'top' && declared.includes('stencil')
+            ? prefs.icon + 4 : 0,
+        // Beside the readings it spends width, and sets a floor on the
+        // body's height: a tile is never shorter than its icon.
+        iconSide: prefs.iconpos !== 'top' && declared.includes('stencil') ? prefs.icon : 0,
+    }, { cols: pinned > 0 ? 0 : lastAutoCols, scale: lastAutoScale });
+    const cols = layout.cols;
+    lastAutoCols = pinned > 0 ? 0 : cols;   // pinned: column hysteresis restarts when auto returns
+    lastAutoScale = layout.scale;
+    $('wall').style.setProperty('--gw-scale', String(layout.scale));
 
     if (!multi) {
         canvas.classList.add('gwall');
@@ -788,7 +909,7 @@ function renderGrid(board) {
  */
 function render(board) {
     const sameBoard = (lastBoard?.id ?? lastBoard?.name) === (board.id ?? board.name);
-    if (!sameBoard) lastAutoCols = 0;
+    if (!sameBoard) { lastAutoCols = 0; lastAutoScale = 0; }
     // A refresh must not steal the reader's place: replaceChildren resets
     // the scroller to the top, so a wall taller than its screen snapped
     // back every ten seconds - unreadable below the fold by construction.
@@ -921,10 +1042,14 @@ function render(board) {
             a.textContent = s.address;
             label.appendChild(a);
         }
-        if (Number(s.alerts) > 0) {
+        // The same words as a grid tile (2026-10-31): the worst alert named,
+        // or for a device that is not up and has nothing else open, how long.
+        const alert = alertLine(s);
+        const said = status === null ? null : statusLine(s);
+        if (alert !== null || said !== null) {
             const c = document.createElement('span');
-            c.className = 'count';
-            c.textContent = `${s.alerts} alert${Number(s.alerts) === 1 ? '' : 's'}`;
+            c.className = alert !== null ? `count sev-${alert.sev}` : 'count';
+            c.textContent = alert !== null ? alert.text : said;
             label.appendChild(c);
         }
         canvas.appendChild(el);
@@ -988,6 +1113,29 @@ function withCurrent(options, current, unit) {
         ? options : [...options, [current, `${current} ${unit} (from the URL)`]];
 }
 
+/** A note under a control: one short line, and - when there is more to say -
+ *  an (i) that opens the rest in place (2026-10-31, the app's 2026-10-24
+ *  pattern brought to the wall: a long note is read once and skipped after). */
+function note(panel, short, more) {
+    const n = el('div', 'note');
+    n.appendChild(document.createTextNode(short));
+    if (more) {
+        const b = el('button', 'more', 'i');
+        b.type = 'button';
+        b.title = 'more about this';
+        b.setAttribute('aria-expanded', 'false');
+        const m = el('span', 'more-text hidden', ` ${more}`);
+        b.addEventListener('click', () => {
+            const open = m.classList.toggle('hidden') === false;
+            b.setAttribute('aria-expanded', String(open));
+        });
+        n.appendChild(document.createTextNode(' '));
+        n.appendChild(b);
+        n.appendChild(m);
+    }
+    panel.appendChild(n);
+}
+
 function buildPanel() {
     const panel = $('wall-panel');
     // Rebuilt in place when a choice adds or withdraws controls, so keep the
@@ -995,17 +1143,120 @@ function buildPanel() {
     const keepScroll = panel.scrollTop;
     panel.replaceChildren();
 
-    // THEME. The engine has been here since the wall shipped (?theme= and the
-    // ?themes= rotation, borrowed from PingCanvas's kiosk); what was missing
-    // was a way to pick one without editing a URL by hand.
-    // 2026-09-27: and the rotation, which had the same gap - it existed only
-    // for someone who knew the URL words. Rotating or not is asked FIRST,
-    // because it decides which controls follow: the one-theme picker is
-    // withdrawn while a rotation runs, since it would change nothing.
+    // IN THE ORDER A PERSON SETS UP A SCREEN (2026-10-31, IDEAS-2026-10-31-
+    // WALL item 6): what is on a tile, how big, looking after the screen,
+    // how often. It opened on the theme rotation - the burn-in guards ahead
+    // of the question everybody opens this panel to answer - and ticked the
+    // values by their tile labels, "top", "fs" and "vol" among them.
+    heading(panel, "what's on a tile");
+
+    // WHICH DEVICES. Offered ONLY on a grid board: a drawn board's geometry
+    // IS its information, so hiding the healthy would punch holes in a
+    // topology rather than shorten a list, and a control that would mislead
+    // is worse than one that is merely absent. No dead controls here.
+    if (lastBoard?.grid) {
+        selectRow(panel, 'devices', [['all', 'every device'], ['problems', 'problems only']],
+            prefs.only, (v) => setPref('only', v));
+        note(panel, 'Problems only hides the devices that are up with nothing wrong.',
+            'Anything unknown, down, stale or in maintenance stays. The count at the top always describes '
+            + 'the whole board, and a banner says how many are hidden on this screen.');
+    }
+
+    // THE VALUES - only what the board declared, which is the exposure
+    // argument made visible: this list IS the grant, and the ticks only
+    // subtract. Named in words and grouped as a device is read; the tile's
+    // own short label follows each, so the tick and the tile can be matched.
+    // The icon is not in this list (slice 39): it is artwork beside the
+    // readings, and has its own controls below.
+    const declaredAll = (lastBoard?.grid?.fields || []).filter((k) => FIELD_FMT[k]);
+    const declared = declaredAll.filter((k) => k !== 'stencil');
+    if (declared.length > 0) {
+        const shown = new Set(shownOn(lastBoard));
+        for (const group of FIELD_GROUPS) {
+            const mine = declared.filter((k) => FIELD_FMT[k].group === group);
+            if (mine.length === 0) continue;
+            panel.appendChild(el('div', 'fgroup', group));
+            const box = el('div', 'fields');
+            for (const k of mine) {
+                const lab = el('label');
+                const cb = document.createElement('input');
+                cb.type = 'checkbox';
+                cb.checked = shown.has(k);
+                cb.addEventListener('change', () => setFieldShown(k, cb.checked));
+                lab.appendChild(cb);
+                lab.appendChild(el('span', null, FIELD_FMT[k].name));
+                lab.appendChild(el('span', 'flabel', FIELD_FMT[k].label));
+                box.appendChild(lab);
+            }
+            panel.appendChild(box);
+        }
+        note(panel, 'A tick changes this screen alone.',
+            'Every value this board allows is listed. The word after each is what the tile prints beside '
+            + 'the reading.');
+    }
+
+    // Both halves of the icon, together, because they are one decision -
+    // offered only when the board declared it: the panel may hide what a
+    // board grants and can never reveal what it withheld.
+    if (declaredAll.includes('stencil')) {
+        selectRow(panel, 'device icon', [['show', 'show'], ['hide', 'hide']],
+            shownOn(lastBoard).includes('stencil') ? 'show' : 'hide', (v) => setFieldShown('stencil', v === 'show'));
+        // The operator measured these against their own mockup: 40 reasonably
+        // legible, 60 very visible, 80 starting to push it at a normal width.
+        // It grows with the text, as everything on a tile does.
+        sliderRow(panel, 'icon size', 'icon', 16, 96, 2, 'px');
+        selectRow(panel, 'icon position', [
+            ['side', 'beside the readings'],
+            ['top', 'above the name'],
+        ], prefs.iconpos, (v) => setPref('iconpos', v));
+    }
+
+    heading(panel, 'size and layout');
+    selectRow(panel, 'text size', [['auto', 'fit this screen'], ['manual', 'set by hand']],
+        prefs.scale === 'auto' ? 'auto' : 'manual', (v) => {
+            setPref('scale', v === 'auto' ? 'auto' : Math.round((lastAutoScale || 1) * 100));
+            buildPanel();
+        });
+    if (prefs.scale !== 'auto') sliderRow(panel, 'size', 'scale', 60, 300, 5, '%');
+    note(panel, 'Fit this screen draws the board as large as it can without scrolling, up to 300%.',
+        'Tiles, padding and the icon grow with the text. A new reading never resizes the wall by a '
+        + 'small step; a board that gains or loses devices does.');
+    const colOpts = [['', 'board default'], ['auto', 'fit this screen']];
+    for (let i = 1; i <= 12; i++) colOpts.push([String(i), `${i} column${i === 1 ? '' : 's'}`]);
+    selectRow(panel, 'columns', colOpts, prefs.cols, (v) => setPref('cols', v));
+    selectRow(panel, 'reading layout', [
+        ['center', 'names and values together'],
+        ['split', 'names left, values at the edge'],
+    ], prefs.align, (v) => setPref('align', v));
+    // Slice 33: two columns of readings keep a tall tile squarer and its
+    // icon proportionate - the operator's three screenshots, in order.
+    selectRow(panel, 'readings in', [
+        ['auto', 'one, two or three columns, by count'],
+        ['1', 'one column'],
+        ['2', 'two columns'],
+        ['3', 'three columns'],
+    ], String(prefs.fcols), (v) => setPref('fcols', v === 'auto' ? 'auto' : Number(v)));
+    selectRow(panel, 'a reading a device lacks', [
+        ['auto', 'leave it out'],
+        ['show', 'keep its empty line'],
+    ], prefs.blanks, (v) => setPref('blanks', v));
+    selectRow(panel, 'bars under percentages', [['off', 'off'], ['on', 'on']],
+        prefs.bars, (v) => setPref('bars', v));
+    note(panel, 'A thin bar under CPU, memory, disk, GPU and battery, the number kept.');
+    sliderRow(panel, 'minimum tile height', 'minh', 0, 320, 4, 'px');
+    sliderRow(panel, 'space between tiles', 'gap', 0, 40, 1, 'px');
+    sliderRow(panel, 'padding inside tiles', 'pad', 2, 24, 1, 'px');
+    note(panel, 'Raise the minimum height to push tiles toward squares; 0 lets each take its own height.');
+
+    // SCREEN CARE - the kiosk's burn-in pair. The theme engine has been here
+    // since the wall shipped (?theme= and the ?themes= rotation, borrowed
+    // from PingCanvas's kiosk); rotating or not is asked FIRST, because it
+    // decides which controls follow - the one-theme picker is withdrawn
+    // while a rotation runs, since it would change nothing.
+    heading(panel, 'screen care');
     const themes = window.Themes?.THEMES ?? {};
     const names = Object.keys(themes);
     if (names.length > 0) {
-        heading(panel, 'theme');
         const groups = [...new Set(names.map((n) => themes[n].group).filter(Boolean))];
         const ringOpts = [['', 'off - one theme'], ['all', 'every theme'],
             ...groups.map((g) => [g.toLowerCase(), `${g} themes`])];
@@ -1014,7 +1265,7 @@ function buildPanel() {
         // A hand-written list stays selectable as itself rather than being
         // shown as "off" and lost at the next unrelated change.
         if (!ringOpts.some(([v]) => v === ringCur)) ringOpts.push([ringCur, `the URL's list (${ringCur})`]);
-        selectRow(panel, 'rotate through', ringOpts, ringCur, (v) => {
+        selectRow(panel, 'rotate themes', ringOpts, ringCur, (v) => {
             setPref('themes', v);
             startTheming();
             buildPanel();
@@ -1044,15 +1295,11 @@ function buildPanel() {
                 startTheming();
             });
         }
-        panel.appendChild(el('div', 'note',
-            'A rotation repaints the backdrop and the header on a timer, which spreads wear across '
-            + 'a screen that otherwise shows one image for months.'));
+        note(panel, 'A rotation repaints the backdrop and header on a timer.',
+            'It spreads wear across a screen that otherwise shows one image for months.');
     }
-
-    // SCREEN SHIFT - the other half of the kiosk's burn-in pair. Offered on
-    // every board: a drawn board's outlines are exactly the fixed edges it
-    // guards against.
-    heading(panel, 'screen shift');
+    // The other half: offered on every board - a drawn board's outlines are
+    // exactly the fixed edges it guards against.
     selectRow(panel, 'move the wall by up to', withCurrent([
         [0, 'off'], [4, '4 px'], [8, '8 px'], [12, '12 px'], [16, '16 px'], [24, '24 px'],
     ], prefs.shift, 'px'), prefs.shift, (v) => {
@@ -1068,103 +1315,9 @@ function buildPanel() {
             startShifting();
         });
     }
-    panel.appendChild(el('div', 'note',
-        'Burn-in follows edges that never move: tile outlines, the header. This jumps the whole wall '
-        + 'to a random offset within that distance, keeping a margin that wide so nothing is cut off.'));
-
-    // WHAT TO SHOW. Offered ONLY on a grid board, for the same reason the
-    // stencil control is: a drawn board's geometry IS its information, so
-    // hiding the healthy would punch holes in a topology rather than shorten
-    // a list, and a control that would mislead is worse than one that is
-    // merely absent. No dead controls on this panel.
-    if (lastBoard?.grid) {
-        heading(panel, 'what to show');
-        selectRow(panel, '', [['all', 'every device'], ['problems', 'problems only']],
-            prefs.only, (v) => setPref('only', v));
-        panel.appendChild(el('div', 'note',
-            'Hides devices that are up with no alerts. Anything unknown, down, '
-            + 'stale or in maintenance stays. The count above always describes the '
-            + 'whole board, and the banner says how many are hidden here.'));
-    }
-
-    // FIELDS - only what the board declared, which is the exposure argument
-    // made visible: this list IS the grant, and the ticks only subtract.
-    // Slice 39: the stencil comes OUT of this list. It is not a value on a
-    // tile, it is artwork beside them, and FIELD_FMT has said exactly that in
-    // a comment since slice 32. Leaving it here split ONE concept across two
-    // panel sections - the on/off tick in this list, the size slider under
-    // "text" - and the cost was measured the only way this kind of cost ever
-    // is: the operator asked for a size control to be BUILT, because they had
-    // seen the "text" heading above the existing one and skipped past it. An
-    // icon is not text. One concept, one place, immediately below.
-    const declaredAll = (lastBoard?.grid?.fields || []).filter((k) => FIELD_FMT[k]);
-    const declared = declaredAll.filter((k) => k !== 'stencil');
-    if (declared.length > 0) {
-        heading(panel, 'values on each tile');
-        const shown = new Set(shownOn(lastBoard));
-        const box = el('div', 'fields');
-        for (const k of declared) {
-            const lab = el('label');
-            const cb = document.createElement('input');
-            cb.type = 'checkbox';
-            cb.checked = shown.has(k);
-            cb.addEventListener('change', () => setFieldShown(k, cb.checked));
-            lab.appendChild(cb);
-            lab.appendChild(el('span', null, FIELD_FMT[k].label));
-            box.appendChild(lab);
-        }
-        panel.appendChild(box);
-        panel.appendChild(el('div', 'note',
-            'Every value this board allows is here, ticked if this screen shows it - a tick changes this screen alone.'));
-    }
-
-    // Both halves of the icon, together, because they are one decision.
-    // Offered ONLY when the board declared the stencil: the panel may hide
-    // what a board grants and can never reveal what it withheld, so an
-    // undeclared icon gets no control here at all rather than a dead one.
-    if (declaredAll.includes('stencil')) {
-        heading(panel, 'device icon');
-        selectRow(panel, 'icon', [['show', 'show'], ['hide', 'hide']],
-            shownOn(lastBoard).includes('stencil') ? 'show' : 'hide', (v) => setFieldShown('stencil', v === 'show'));
-        // The operator measured these against their own mockup: 40 reasonably
-        // legible, 60 very visible, 80 starting to push it at a normal width.
-        sliderRow(panel, 'size', 'icon', 16, 96, 2, 'px');
-        selectRow(panel, 'position', [
-            ['side', 'beside the readings'],
-            ['top', 'above the name'],
-        ], prefs.iconpos, (v) => setPref('iconpos', v));
-    }
-
-    heading(panel, 'layout');
-    const colOpts = [['', 'board default'], ['auto', 'auto (fit this screen)']];
-    for (let i = 1; i <= 12; i++) colOpts.push([String(i), `${i} column${i === 1 ? '' : 's'}`]);
-    selectRow(panel, 'columns', colOpts, prefs.cols, (v) => setPref('cols', v));
-    sliderRow(panel, 'space between tiles', 'gap', 0, 40, 1, 'px');
-    sliderRow(panel, 'padding inside tiles', 'pad', 2, 24, 1, 'px');
-    sliderRow(panel, 'minimum tile height', 'minh', 0, 320, 4, 'px');
-    panel.appendChild(el('div', 'note',
-        'Raise the minimum height to push tiles toward squares; 0 lets them shrink to their text.'));
-
-    heading(panel, 'text');
-    sliderRow(panel, 'size', 'scale', 60, 220, 5, '%');
-    // Slice 33: the operator watched a tile grow into a tall ribbon as they
-    // ticked fields on, with the icon stranded beside it. Two columns of
-    // readings keeps the tile squarer and the icon proportionate - their
-    // three screenshots are the argument, in order.
-    selectRow(panel, 'readings in', [
-        ['auto', 'auto (by value count)'],
-        ['1', 'one column'],
-        ['2', 'two columns'],
-        ['3', 'three columns'],
-    ], String(prefs.fcols), (v) => setPref('fcols', v === 'auto' ? 'auto' : Number(v)));
-    selectRow(panel, 'readings a device lacks', [
-        ['auto', 'hide the line'],
-        ['show', 'keep the empty line'],
-    ], prefs.blanks, (v) => setPref('blanks', v));
-    selectRow(panel, 'reading layout', [
-        ['split', 'name left, value right'],
-        ['center', 'name and value together'],
-    ], prefs.align, (v) => setPref('align', v));
+    note(panel, 'Moves the whole wall a few pixels now and then.',
+        'Burn-in follows edges that never move: tile outlines, the header. This jumps the wall to a '
+        + 'random offset within that distance, keeping a margin that wide so nothing is cut off.');
 
     heading(panel, 'refresh');
     const iv = new URLSearchParams(location.search).get('interval') ?? '10';

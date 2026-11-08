@@ -9,7 +9,7 @@
 // this ships without a fleet-wide rediscovery plan only because absence of
 // the connector object leaves behaviour exactly as it was.
 //
-// The DC-2 block is real data, pasted from the operator's stock-Microsoft
+// The DC block is real data, pasted from the operator's stock-Microsoft
 // SNMP service on 2026-08-27 - the walkthrough that showed the name
 // patterns never firing (stock ifName is ethernet_NNNNN; the truth lives in
 // ifDescr) and eighteen NDIS filter clones tracked.
@@ -68,7 +68,7 @@ eq('a Bluetooth adapter reporting a real connector is still not tracked',
 eq('a WAN Miniport reporting false(2) is doubly refused',
     defaultTracked(6, 'WAN Miniport (IP)', null, 2), false);
 
-console.log('\nDC-2, stock Microsoft SNMP, real strings (2026-08-27):');
+console.log('\na domain controller, stock Microsoft SNMP, real strings (2026-08-27):');
 console.log('- the truth is in ifDescr; ifName is ethernet_NNNNN and says nothing');
 eq('LAC* 9 by DESCR unticks even though ifName is opaque',
     defaultTracked(6, 'ethernet_32774', 'Local Area Connection* 9', null), false);

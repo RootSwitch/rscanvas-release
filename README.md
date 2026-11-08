@@ -8,7 +8,8 @@ driven by your own network diagram. Node with TypeScript over PostgreSQL,
 with each concern on its own runtime and its own bounded share of the
 database, so a slow query cannot stall a poll.
 
-**Status: alpha (0.1.0-alpha.13).** It works, and it is getting polished. One
+**Status: beta (0.1.0-beta.1).** Its features are settled; what changes from
+here is polish and fixes, under the promises below. One
 operator has run it for a season on a home network of about forty devices of
 mixed make, and it has been load-tested to 30,000 tracked entities - on a
 12 vCPU virtual machine for two weeks, and on an 8-thread mini PC taking
@@ -18,7 +19,7 @@ from each earlier alpha, backup and restore, uninstall, power loss, a
 database outage, a full disk, and a new user's first fifteen minutes in the
 browser. The fourth fixes what running the third on that network and on the
 30,000-entity lab turned up. The seventh adds service checks: web pages,
-TCP ports, and voice and throughput tests to your sites.
+TCP ports, and voice and bandwidth tests to your sites.
 `docs/WHAT-IT-WATCHES.md` lists everything it collects and every alert it can
 raise, with the shipped defaults; `KNOWN-ISSUES.md` says what is missing or
 untested; `TESTING.md` says what was measured and how; `CHANGELOG.md` says
@@ -90,10 +91,10 @@ so they show the page as the code now draws it.
   and endpoints (the status code, response time and certificate expiry,
   and if you ask, a word or one JSON field in the answer), TCP ports, and
   against an iperf3 responder at a site, a voice test - one G.711-shaped
-  call each way, scored as loss, jitter and a MOS - and a throughput test
+  call each way, scored as loss, jitter and a MOS - and a bandwidth test
   that proves a capped rate or fills the link, at any hour or only in the
   hours you choose, measuring the latency the load causes. Each alerts on
-  its own and charts like a sensor; throughput tests run one at a time and
+  its own and charts like a sensor; bandwidth tests run one at a time and
   never beside a voice test, and when every outside check fails at once,
   one alert says so instead of one per check.
 - **Syslog and traps.** UDP listeners with bounded ingest, full-text search
@@ -116,14 +117,16 @@ so they show the page as the code now draws it.
   by traffic received and sent and by errors and discards, and the top 10
   CPU and memory, over 6 hours, 24 hours or 7 days, each with its change
   against the window before. Service health by site: the last voice and
-  throughput tests against the run before and the day's lowest, and every
+  bandwidth tests against the run before and the day's lowest, and every
   web and TCP check. On the Reports tab, an interface traffic report gives
   GB in and out per day with peaks and coverage, and a services report each
   check's average, worst and standard deviation per day and over the
   period - on the page or as CSV.
 - **Boards and the wall.** Boards generated from the device list by location
   or application - one group, several, or the whole fleet - laid out
-  automatically to fit each screen, on a wall display with capability
+  automatically to fit each screen, the text as large as the screen allows,
+  each tile naming its worst alert ("CPU 97%", "down 10d"), on a wall
+  display with capability
   tokens for kiosks and burn-in guards for screens that never switch off: a
   timed theme rotation and a small random shift of the whole wall. A board
   notices when its group gains or loses devices and offers to catch up, and
@@ -139,6 +142,42 @@ so they show the page as the code now draws it.
 Two companions live in their own repositories: **RSNMPAgent**, a small
 Windows SNMP agent with stable interface indexes, and **RSFleet**, synthetic
 SNMP fleets for demonstrations and load tests.
+
+## What the beta promises
+
+From 0.1.0-beta.1 the features are settled: what changes from here is
+polish and fixes, not shape. Every beta keeps five promises.
+
+- **Upgrades in place.** Every beta upgrades from the one before it, and
+  the first from the last alpha, by `INSTALL.md`'s upgrade steps: unpack
+  the new bundle and re-run the installer. No SQL to run by hand, and no
+  history lost.
+- **Settled names.** Environment variables, installer flags and the
+  database's roles keep their names. A change that cannot be avoided keeps
+  the old name working for one more release, and `CHANGELOG.md` lists it
+  under "Upgrading".
+- **The HTTP API belongs to the web page.** It is how the page talks to
+  its server, not a public interface: a script that calls it may need
+  changing after any release.
+- **No open security finding above Low** without a written acceptance in
+  `KNOWN-ISSUES.md`, saying who accepted it and why.
+- **Backups across one version.** A backup taken on one beta restores on
+  the next: the restore re-runs the installer, which brings the schema
+  forward.
+
+**What it has run on.** One network, the author's: about forty devices of
+mixed make, for a season. The load-test lab: the 30,000-entity synthetic
+fleet on a 12 vCPU virtual machine, on a 4 vCPU, 4 GB one, and on 4-core
+mini PCs. And the demo network above. Every install has been Ubuntu 24.04
+with PostgreSQL 18 and Node 22.
+
+**What it has not.** High availability: a standby server, or two sharing
+the load. More than one organisation in one install. 30,000 entities on
+anything smaller than those lab machines. Gear beyond the makes
+`docs/WHAT-IT-WATCHES.md` names: anything that speaks standard SNMP is
+polled, but only those makes' own sensors have been read from real
+devices. And anyone else's install: the first is a goal of the beta, and
+the "Installed it?" line above is how to send one.
 
 ## Requirements
 
@@ -184,8 +223,9 @@ from `ADMIN_USERNAME`, default `admin`). Without `COLLECTOR_ENABLED=1`
 nothing is polled and without `JOBS_ENABLED=1` nothing is rolled up or
 expired; retention stays a dry run until `RETENTION_DRY_RUN=0`, and with no
 `RSCANVAS_SECRET` credential profiles are off. The installer sets all four.
-`npm test` runs the offline suite: eighty-four test files, twenty static
-checkers and a type check, no database needed.
+`npm test` runs the offline suite: seventy-three test files, twenty static
+checkers, the scripts' own self-tests and a type check, no database needed.
+Sixteen more test files need a database or a browser, and say so.
 
 ## Configuration
 

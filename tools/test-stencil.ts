@@ -30,11 +30,11 @@ const check = (want: string, e: Parameters<typeof guessStencil>[0], why: string)
 console.log('stencil guesses against real device strings');
 
 // --- the two order bugs this port exists to fix ------------------------------
-check('switch', { sysDescr: 'RouterOS CRS317-1G-16S+', name: 'CRS317-Core' },
+check('switch', { sysDescr: 'RouterOS CRS326-24G-2S+', name: 'core-sw1' },
     'a MikroTik Cloud Router SWITCH is a switch, not a router (ported rule got this wrong)');
-check('switch', { sysDescr: 'RouterOS CRS309-1G-8S+', name: 'CRS309-1' },
-    'CRS309 likewise');
-check('nas', { sysDescr: 'TrueNAS-13.0-U6.8 (...). Hardware: Intel(R) Xeon(R) W-1290 CPU', name: 'TrueNASMain' },
+check('switch', { sysDescr: 'RouterOS CRS312-4C+8XG', name: 'agg-sw1' },
+    'CRS312 likewise');
+check('nas', { sysDescr: 'TrueNAS-13.0-U6.8 (...). Hardware: Intel(R) Xeon(R) E-2288G CPU', name: 'nas-1' },
     'TrueNAS is a NAS, not a server (ported rule matched freebsd first)');
 
 // --- MikroTik, where the model is the only real evidence ---------------------
@@ -45,8 +45,8 @@ check('', { sysDescr: 'RouterOS 7.20.6', name: 'mikrotik-thing' },
     'RouterOS with NO model is BLANK - the OS does not say what the box is');
 
 // --- UniFi ------------------------------------------------------------------
-check('access point', { sysDescr: 'U6-Enterprise 6.8.2.15592', name: 'U6-Enterprise' }, 'U6 AP');
-check('access point', { sysDescr: 'U7-Pro-XG-B 8.6.11.18870', name: 'U7-Pro-XG' }, 'U7 AP');
+check('access point', { sysDescr: 'U6-Lite 6.8.2.15592', name: 'ap-lobby' }, 'U6 AP');
+check('access point', { sysDescr: 'U7-Outdoor 8.6.11.18870', name: 'ap-yard' }, 'U7 AP');
 check('firewall', { sysDescr: 'UDM-Pro 3.2.12', name: 'udm-pro' }, 'Dream Machine is the gateway');
 
 // --- Cisco IOS-XE, whose banner names an image, not a role (2026-10-08) -----
@@ -58,19 +58,19 @@ check('switch', { sysDescr: 'Cisco IOS Software [Cupertino], Catalyst L3 Switch 
     'a Catalyst 9300 runs IOS-XE too, and says Switch - claimed before the router rule');
 
 // --- appliances that must beat the OS they run on ----------------------------
-check('firewall', { sysDescr: 'pfSense FW-1.dl 2.8.1-RELEASE FreeBSD 15.0-CURRENT amd64', name: 'FW-1' },
+check('firewall', { sysDescr: 'pfSense fw-edge.example.lan 2.8.1-RELEASE FreeBSD 15.0-CURRENT amd64', name: 'fw-edge' },
     'pfSense IS FreeBSD - the appliance rule has to run first');
 check('ups', { sysDescr: 'APC Web/SNMP Management Card (MB:v4.2.9 PF:v3.0.0.12 MN:AP7811B HR:B3)' },
     'the APC card from the shelf walk');
 
 // --- general-purpose operating systems, last ---------------------------------
-check('server', { sysDescr: 'Linux MPC1 6.17.2-1-pve #1 SMP x86_64', name: 'MPC1' },
+check('server', { sysDescr: 'Linux pve-node1 6.17.2-1-pve #1 SMP x86_64', name: 'pve-node1' },
     'a Proxmox HOST is a physical server - the -pve kernel marks the host, not a guest');
-check('server', { sysDescr: 'Hardware: Intel64 Family 6 Software: Windows Version 6.3 (Build 20348)', name: 'DC-2' },
+check('server', { sysDescr: 'Hardware: Intel64 Family 6 Software: Windows Version 6.3 (Build 20348)', name: 'win-dc1' },
     'Windows Server 2022');
-check('server', { sysDescr: 'Linux dns-1 6.12.0-211.44.1.el10_2.x86_64 #1 SMP', name: 'DNS-1' },
+check('server', { sysDescr: 'Linux ns1 6.12.0-211.44.1.el10_2.x86_64 #1 SMP', name: 'ns1' },
     'a Linux box with no CPU model yet reads as a server');
-check('server', { sysDescr: 'Linux pi3b 6.18.34+rpt-rpi-v8 #1 SMP aarch64', name: 'pi3b' },
+check('server', { sysDescr: 'Linux rpi-sensor 6.18.34+rpt-rpi-v8 #1 SMP aarch64', name: 'rpi-sensor' },
     'a Pi is a server as far as SNMP can tell');
 
 // --- silence, which is half the design ---------------------------------------
@@ -83,16 +83,16 @@ check('', { sysDescr: 'QEMU Virtual CPU version 2.5+' },
     + 'the cpuModel field, not free text');
 
 // --- virtual versus physical, the whole reason the inventory read exists ------
-check('vm', { sysDescr: 'Linux dns-1 6.12.0-211.44.1.el10_2.x86_64 #1 SMP', name: 'DNS-1',
+check('vm', { sysDescr: 'Linux ns1 6.12.0-211.44.1.el10_2.x86_64 #1 SMP', name: 'ns1',
     cpuModel: 'QEMU Virtual CPU version 2.5+' },
     'the SAME sysDescr as the server case above, now a VM because the CPU says so');
-check('server', { sysDescr: 'Linux MPC1 6.17.2-1-pve #1 SMP x86_64', name: 'MPC1',
+check('server', { sysDescr: 'Linux pve-node1 6.17.2-1-pve #1 SMP x86_64', name: 'pve-node1',
     cpuModel: 'Intel(R) N150' },
     'a Proxmox HOST has a real CPU - the machine that RUNS guests is not one');
-check('server', { sysDescr: 'Linux dns-1 6.12.0-211.44.1.el10_2.x86_64', name: 'DNS-1',
+check('server', { sysDescr: 'Linux ns1 6.12.0-211.44.1.el10_2.x86_64', name: 'ns1',
     cpuModel: null },
     'no CPU model is NOT evidence of physicality - absence keeps the honest answer');
-check('firewall', { sysDescr: 'pfSense FW-1 2.8.1-RELEASE FreeBSD 15.0-CURRENT amd64',
+check('firewall', { sysDescr: 'pfSense fw-edge 2.8.1-RELEASE FreeBSD 15.0-CURRENT amd64',
     cpuModel: 'QEMU Virtual CPU version 2.5+' },
     'a VIRTUALISED firewall is still a firewall - the appliance rule claims it first');
 check('vm', { sysDescr: 'Linux web-3 6.1.0 x86_64', cpuModel: 'Common KVM processor' },
@@ -115,7 +115,7 @@ check('server', { sysDescr: 'SNMPCanvas fleet mock - Linux lab-node-011 6.8.0 x8
         if (g !== '') seen.add(g);
     };
     for (const d of [
-        'RouterOS CRS317-1G-16S+', 'RouterOS hEX S', 'TrueNAS-13.0-U6.8',
+        'RouterOS CRS326-24G-2S+', 'RouterOS hEX S', 'TrueNAS-13.0-U6.8',
         'pfSense firewall', 'Linux server 6.8.0', 'UniFi AP-AC-Pro access point',
         'APC Smart-UPS 1500', 'VMware ESXi vm guest', 'Synology DiskStation storage array',
         'Cisco IOS switch c2960', 'MikroTik RB5009 router',

@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.1.0-beta.1 - 2026-11-08
+
+The first beta. Its features are alpha.13's; what it adds is a promise
+about them. From here what changes is polish and fixes, not shape, and
+the README now says what every beta keeps - upgrades in place, settled
+names, backups that restore on the next release - and what RSCanvas has
+run on and what it has not. Beside that: the wall rebuilt from the
+operator's notes, so a board fills its screen and a changing number moves
+nothing; the iperf test called a bandwidth test everywhere; and a form for
+telling us how an install went. The candidate for this release ran a week
+on the author's network with no restart, no store failure and nothing new
+in its logs; the release itself differs from it only in its version
+number, comments, test fixtures and documents. Built from the public tree on a fresh Linux clone,
+and an alpha.13 install upgraded to it in one step.
+
+### Added
+
+- **What the beta promises, written down.** The README says what every
+  beta keeps: upgrades in place from the release before, settled names
+  for settings, installer flags and database roles, the HTTP API as the
+  page's own rather than a public interface, no security finding above Low
+  without a written acceptance, and a backup that restores on the next
+  release. Beside them, what it has run on and what it has not.
+- **A form for reporting an install.** The public repository's issues
+  offer an install report - where it slowed you down, what read wrong,
+  what gear it watched - every field optional, and the form says what not
+  to paste. The README's "Try it" and the end of `docs/FIRST-HOUR.md` link
+  to it.
+
+### Changed
+
+- **The wall, rebuilt from the operator's notes.** It sizes itself to the
+  screen: the text as large as the board allows without scrolling, up to
+  three times the old size, the tiles, their padding and icons growing with
+  it - eleven servers on a 2560x1440 screen filled a quarter of it in
+  12.5px type, and now fill it. The width a tile needs is measured from its
+  own words, so a large size never cuts a value short. Names and values sit
+  together in a compact block, and each tile is its own height, so a
+  ping-only device is no longer drawn as tall as the six-reading server
+  beside it. A device that is not up says "down 10d" (or "off 3h", "pending
+  first contact") in one line instead of listing every field blank. The
+  alert line names the worst alert and its reading - "CPU 97%", "link down
+  +1" - and a reading whose alert is open wears its colour; a reading the
+  board does not allow never reaches the wall, so neither does its value.
+  A thin bar under each percentage is a setting, off unless chosen. The
+  settings menu lists the values by name in groups ("busiest port's
+  traffic", which the tile now calls "traffic" rather than "top") and runs
+  in the order a screen is set up, the longer notes behind an (i). A wall
+  address saved before keeps its settings; one that set no text size now
+  fits its screen.
+- **A wall's lengths are fixed, so changing numbers move nothing.** One
+  long value had set the width of a whole board: a processor name 45
+  characters long made every tile on its wall the width of the screen, one
+  to a row. A value that is words - hardware, a port's or a disk's name, an
+  address - now takes a line of its own under the readings and stops at 20
+  characters, the rest on hover, and a processor's name drops its clock
+  speed, "(R)", "CPU" and "with Radeon ..." ("AMD Ryzen 9 7950X"). Each
+  number has a set width - traffic "000 Mb/s", a percentage "100%" - and
+  the name and value columns are one width across the wall, so a rate going
+  from 9.6 to 10.4 Mb/s no longer redraws the tiles, and an icon stays
+  where it is. Traffic and bandwidth read in whole numbers (7 Mb/s,
+  158 kb/s); only a rate between 1 and 10 Gb/s keeps a decimal.
+- **The iperf test is a bandwidth test everywhere.** The Dashboard and the
+  reports called it bandwidth; the add form, its alerts, its audit lines
+  and the documents called it throughput. A new test is named "Bandwidth
+  to <address>" unless you name it, and a test already named keeps its
+  name; its alerts read "<name> bandwidth from the site" (or toward it),
+  their rate in Mb/s like every other rate on the page.
+
+### Upgrading
+
+No schema change and no new settings: unpack the bundle and re-run the
+installer, as for every alpha before it. A wall address saved before keeps its
+settings; one that set no text size now fits its screen rather than using
+the old fixed size. A bandwidth test keeps the name it was given, so one
+named "Throughput to ..." under an earlier alpha reads that way until it
+is renamed from its card.
+
 ## 0.1.0-alpha.13 - 2026-10-31
 
 The release that clears the beta list. Everything the triage of
@@ -157,7 +235,7 @@ clone, and an alpha.12 install upgraded to it in one step.
 - **A sensor's alert carries its whole name.** An alert's name was cut at
   the first space before a digit, dash or dot - a rule ported from a parent
   whose sensor names had their reading on the end - so numbered sensors on
-  one device alerted under one name: a CRS317's "Fan 1" and "Fan 2" as
+  one device alerted under one name: a MikroTik switch's "Fan 1" and "Fan 2" as
   "Fan", NVMe "Sensor 1" and "Sensor 2" as "Sensor", and a Catalyst's
   "Switch 1 - Power Supply B" and three fans all as "Switch". None of
   production's numbered sensors had alerted yet; the Cisco supply and fan

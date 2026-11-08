@@ -667,7 +667,7 @@ async function throughput(): Promise<void> {
     const hourly = (n: number) => Array.from({ length: n }, () => ({ durationS: 10, intervalS: 3600 }));
     eq('90 hourly tests fit in 90% of the hour', throughputFits(hourly(90)).ok, true);
     const no = throughputFits(hourly(91));
-    eq('91 do not, and the refusal names the numbers', no.ok ? 'fits' : no.detail.startsWith('throughput tests run one at a time, and these 91 would need 3276 s of every hour'), true);
+    eq('91 do not, and the refusal names the numbers', no.ok ? 'fits' : no.detail.startsWith('bandwidth tests run one at a time, and these 91 would need 3276 s of every hour'), true);
 
     eq('the forward call as 3.16 wrote it on the lab (capped at 200M)', parseIperfTcp(JSON.stringify({
         start: { test_start: { protocol: 'TCP', omit: 2, reverse: 0, target_bitrate: 200000000 } },
@@ -735,7 +735,7 @@ async function throughput(): Promise<void> {
     eq('with no rate of the operator\'s there is no rate rule - only path-down', run(row({}), DEFAULT_RULES).map((c) => c.kind), ['path-down']);
     const withRate: RulesConfig = { ...DEFAULT_RULES, overrides: [{ scope: 'code', code: 'TP1', kind: 'path-tput', warn: 400, crit: 100, enabled: true }] };
     const c = run(row({}), withRate).find((x) => x.kind === 'path-tput');
-    eq('given one, it judges the SLOWER direction and names it (LOWER_IS_BAD)', [c?.severity, c?.label, c?.value], ['warn', 'branch-iperf Throughput to branch throughput from the site', 210]);
+    eq('given one, it judges the SLOWER direction and names it (LOWER_IS_BAD)', [c?.severity, c?.label, c?.value], ['warn', 'branch-iperf Throughput to branch bandwidth from the site', 210]);
     eq('a responder that refuses warns, the rate frozen',
         run(row({ lv_v5: OUTCOME.refused, lv_v0: null, lv_v1: null }), withRate).map((x) => `${x.kind}:${x.frozen ? 'frozen' : x.severity}`),
         ['path-down:warn', 'path-tput:frozen']);

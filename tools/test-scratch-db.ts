@@ -1371,6 +1371,58 @@ console.log('\n31. a log rule\'s scope, resolved to device names when the rules 
     await OPS.deleteDevices(['scratch-crs', 'scratch-crs-b', 'scratch-other']);
 }
 
+// --- 32. what is wrong, on a wall tile (2026-10-31, IDEAS-2026-10-31-WALL) -----------
+console.log('\n32. a wall tile\'s worst alert, its alerted readings, and how long it has been down:');
+{
+    const UP = 'scratch-wall-up';
+    const DOWN = 'scratch-wall-down';
+    await q(`INSERT INTO devices (id, name, host, status, last_poll_ts, last_seen_ts, cpu_pct, snmp_enabled)
+             VALUES (990070, $1, '192.0.2.70', 'up', now(), now(), 97, true)`, [UP]);
+    await q(`INSERT INTO devices (id, name, host, snmp_enabled, reach_state, reach_since_ts, last_seen_ts)
+             VALUES (990071, $1, '192.0.2.71', false, 'down', now() - interval '3 days', now() - interval '3 days')`, [DOWN]);
+    const alert = async (host: string, kind: string, severity: string, value: number | null, unit: string): Promise<void> => {
+        await q(`INSERT INTO alerts (alert_key, state, severity, kind, host, label, first_breach_ts, raised_ts, last_seen_ts, value, unit)
+                 VALUES ($1, 'active', $2, $3, $4, 'scratch wall', now() - interval '1 hour', now() - interval '1 hour', now(), $5, $6)`,
+            [`${kind}:${host}:${Math.random()}`, severity, kind, host, value, unit]);
+    };
+    await alert(UP, 'cpu', 'crit', 97, '%');
+    await alert(UP, 'disk', 'warn', 91, '%');
+    await alert(DOWN, 'device-down', 'crit', null, '');
+    const made = await OPS.createBoard('scratch-wall', 'wall', null, null, null);
+    const id = made.ok ? String(made.rows[0]?.id) : '0';
+    await OPS.rawSetBoardDoc(id, JSON.stringify({ shapes: generatedShapes([UP, DOWN]) }));
+    // The board allows CPU and ping - not the disk.
+    await OPS.setBoardGrid(id, 0, JSON.stringify(['cpu', 'ping']));
+    type Tile = { label: string; status?: string; alerts?: number; worst?: Record<string, unknown>; hot?: Record<string, string>; since?: string };
+    const tiles = async (): Promise<Record<string, Tile>> => {
+        const p = await OPS.boardProjection(id);
+        const shapes = (p.ok ? p.rows[0]?.shapes : []) as Tile[];
+        return Object.fromEntries(shapes.map((s) => [s.label, s]));
+    };
+    let t = await tiles();
+    eq('the worst open alert travels as its kind, severity and - its field allowed - its reading',
+        t[UP]?.worst, { sev: 'crit', kind: 'cpu', unit: '%', value: 97 });
+    eq('an alerted reading is marked for its colour, and only a field the board allows',
+        t[UP]?.hot, { cpu: 'crit' });
+    eq('an up device carries no down time', t[UP]?.since ?? null, null);
+    await q(`UPDATE alerts SET severity = 'crit' WHERE host = $1 AND kind = 'disk'`, [UP]);
+    await q(`UPDATE alerts SET severity = 'warn' WHERE host = $1 AND kind = 'cpu'`, [UP]);
+    t = await tiles();
+    eq('a worst alert whose field the board withholds travels as a word only - never its reading',
+        t[UP]?.worst, { sev: 'crit', kind: 'disk' });
+    eq('and the withheld field is never marked either', t[UP]?.hot, { cpu: 'warn' });
+    const down = t[DOWN];
+    eq('a down device: its status, its down alert as a word', [down?.status, down?.worst], ['down', { sev: 'crit', kind: 'device-down' }]);
+    const since = down?.since ? Date.parse(down.since) : NaN;
+    eq('and how long it has been down - from its reach, for a ping-only device',
+        Math.abs(since - (Date.now() - 3 * 86400_000)) < 120_000, true);
+    await q(`DELETE FROM alerts WHERE host IN ($1, $2)`, [UP, DOWN]);
+    t = await tiles();
+    eq('no alerts: no worst, no marks', [t[UP]?.worst ?? null, t[UP]?.hot ?? null, t[UP]?.alerts], [null, null, 0]);
+    await OPS.deleteBoard(id);
+    await OPS.deleteDevices([UP, DOWN]);
+}
+
 await db.end();
 await closeAll();
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

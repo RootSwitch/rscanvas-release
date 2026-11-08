@@ -32,7 +32,7 @@ const find = (kind: string, idx: string, name: string, extra: SensorExtra): Repi
 
 console.log('the DC shape - the reason this module exists:');
 {
-    // DC-3, literally: cpu pinned at hrProcessorLoad .4/.5, the reboot
+    // A DC, literally: cpu pinned at hrProcessorLoad .4/.5, the reboot
     // re-dealt the cores to .3/.4. Same kind, same symbolic index 'cpu' -
     // the instruction refreshes in place.
     const plan = planSensorRepin(

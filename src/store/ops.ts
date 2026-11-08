@@ -982,41 +982,44 @@ export function buildWhere(
  * which; the exposure decision itself is simply whether the key is in the
  * board's list.
  */
+// The labels are the wall menu's own words with the tile's short label after
+// (2026-10-31): the board editor and the wall's settings named the same
+// values two ways ("top interface usage" here, "top" on the tile).
 export const GRID_FIELDS: ReadonlyArray<{ key: string; label: string; identity: boolean }> = [
     // VALUE FIELDS FIRST, in roughly the order an operator reaches for them.
     // The registry order is also the render order down a tile, so this list
     // is a layout decision as much as a vocabulary.
-    { key: 'cpu', label: 'CPU %', identity: false },
-    { key: 'mem', label: 'memory %', identity: false },
+    { key: 'cpu', label: 'processor load (CPU)', identity: false },
+    { key: 'mem', label: 'memory used (mem)', identity: false },
     // Slice 69: every GPU's load on one line, busiest first on the wall.
-    { key: 'gpu', label: 'GPU load (each card)', identity: false },
-    { key: 'top', label: 'top interface usage', identity: false },
-    { key: 'fs', label: 'fullest filesystem %', identity: false },
-    { key: 'temp', label: 'temperature', identity: false },
-    { key: 'errs', label: 'interface errors/s', identity: false },
-    { key: 'uptime', label: 'uptime', identity: false },
-    { key: 'ping', label: 'ping rtt', identity: false },
-    { key: 'snmp', label: 'SNMP rtt', identity: false },
-    { key: 'batt', label: 'battery %', identity: false },
-    { key: 'runtime', label: 'battery runtime', identity: false },
+    { key: 'gpu', label: 'GPU load, each card (GPU)', identity: false },
+    { key: 'top', label: "busiest port's traffic (traffic)", identity: false },
+    { key: 'fs', label: 'fullest disk, % used (fs)', identity: false },
+    { key: 'temp', label: 'temperature (temp)', identity: false },
+    { key: 'errs', label: 'interface errors a second (errs)', identity: false },
+    { key: 'uptime', label: 'time since restart (up)', identity: false },
+    { key: 'ping', label: 'ping round trip (ping)', identity: false },
+    { key: 'snmp', label: 'SNMP response time (snmp)', identity: false },
+    { key: 'batt', label: 'UPS battery (batt)', identity: false },
+    { key: 'runtime', label: 'UPS runtime left (runtime)', identity: false },
     // SERVICE CHECKS (2026-10-07, SLICE-SERVICE-VIEWS-PLAN step 4): what the
     // device's checks found, as values - never a check's name, which is an
     // internal service's name (the operator's ruling). Several tests of one
     // kind fold into the worst; web and TCP checks are a count.
-    { key: 'mos', label: 'voice MOS (worst of its tests)', identity: false },
-    { key: 'bw', label: 'bandwidth Mbps (slower direction)', identity: false },
-    { key: 'svc', label: 'web and TCP checks ok', identity: false },
+    { key: 'mos', label: 'voice quality, worst of its tests (MOS)', identity: false },
+    { key: 'bw', label: 'bandwidth test, slower direction (bw)', identity: false },
+    { key: 'svc', label: 'web and TCP checks passing (svc)', identity: false },
     // IDENTITY FIELDS LAST, grouped so the split the panel labels is visible
     // in the list itself rather than only in the tags.
     // Slice 32: the icon is identity, and the call is deliberate - it names
     // what a thing IS ("that one is the firewall"), which is exactly the
     // kind of fact a screenshot-safe board may want to withhold even while
     // showing every number.
-    { key: 'stencil', label: 'device type icon', identity: true },
-    { key: 'address', label: 'IP address', identity: true },
-    { key: 'hardware', label: 'hardware / CPU model', identity: true },
-    { key: 'topif', label: 'top interface NAME', identity: true },
-    { key: 'fsname', label: 'filesystem NAME', identity: true },
+    { key: 'stencil', label: 'device icon', identity: true },
+    { key: 'address', label: 'address (addr)', identity: true },
+    { key: 'hardware', label: 'hardware model (hw)', identity: true },
+    { key: 'topif', label: "busiest port's name (if)", identity: true },
+    { key: 'fsname', label: "fullest disk's name (vol)", identity: true },
 ];
 
 /**
@@ -1029,7 +1032,7 @@ export const GRID_FIELDS: ReadonlyArray<{ key: string; label: string; identity: 
  *     the same posture as show_addresses defaulting false. Ticking one is a
  *     decision somebody makes, never one they inherit.
  *   * NOTHING WIDE. `hardware` is the longest value any tile can hold - "AMD
- *     Ryzen 9 9950X3D 16-Core Processor" beside "2%" - and one wide field
+ *     Ryzen 9 7950X 16-Core Processor" beside "2%" - and one wide field
  *     sets the width of every column on the wall. The operator watched it
  *     happen at sixteen fields and asked for it out of the default; it is
  *     one tick away for the boards that want it.
@@ -1115,6 +1118,22 @@ export const deviceStatusSql = (a: string): string => `
               THEN 'pending'
          WHEN ${a}.reach_state = 'down' THEN 'down'
          ELSE ${a}.status END`;
+
+/**
+ * The wall field an alert kind's reading belongs to, or NULL (2026-10-31).
+ * Decides two things in the board projection: whether the worst alert's
+ * reading may travel (only when the board allows this field - BOARD-EXPOSURE
+ * clause 1), and which shown reading wears its alert's colour. Kinds with no
+ * field of their own - down, link down, a log rule - travel as a word only.
+ */
+const ALERT_FIELD_SQL = (k: string): string => `(CASE ${k}
+    WHEN 'cpu' THEN 'cpu' WHEN 'mem' THEN 'mem' WHEN 'disk' THEN 'fs'
+    WHEN 'temp' THEN 'temp' WHEN 'temp-change' THEN 'temp'
+    WHEN 'battery' THEN 'batt' WHEN 'runtime' THEN 'runtime'
+    WHEN 'if-util' THEN 'top' WHEN 'if-errors' THEN 'errs' WHEN 'ping-loss' THEN 'ping'
+    WHEN 'path-mos' THEN 'mos' WHEN 'path-tput' THEN 'bw'
+    WHEN 'svc-down' THEN 'svc' WHEN 'svc-content' THEN 'svc' WHEN 'svc-ms' THEN 'svc' WHEN 'svc-cert' THEN 'svc'
+    END)`;
 
 export const OPS = {
     /**
@@ -4206,6 +4225,39 @@ export const OPS = {
                                               < now() - (d.poll_interval_s * 3 || ' seconds')::interval
                                  END,
                        'alerts', COALESCE(a.n, 0),
+                       -- WHAT IS WRONG, NOT JUST HOW MUCH (2026-10-31,
+                       -- IDEAS-2026-10-31-WALL items 4, 5, 7). The worst
+                       -- open alert's kind and severity - a status value of
+                       -- the binding, as clause 1 allows - and its reading
+                       -- ONLY when the board allows the field that reading
+                       -- belongs to, so a wall never learns a value its board
+                       -- withheld. Which allowed fields have an alert open,
+                       -- for the tile to colour them. And how long a down
+                       -- device has been down.
+                       'worst', CASE WHEN COALESCE(a.n, 0) > 0 THEN (
+                           SELECT jsonb_build_object(
+                                    'kind', w.kind, 'sev', w.severity,
+                                    'value', CASE WHEN COALESCE(b.grid_fields, '[]'::jsonb) ? ${ALERT_FIELD_SQL('w.kind')}
+                                                  THEN to_jsonb(w.value) END,
+                                    'unit', CASE WHEN COALESCE(b.grid_fields, '[]'::jsonb) ? ${ALERT_FIELD_SQL('w.kind')}
+                                                 THEN to_jsonb(w.unit) END)
+                             FROM alerts w
+                            WHERE w.host = d.name AND w.state != 'cleared'
+                            ORDER BY (w.state = 'active') DESC, (w.severity = 'crit') DESC,
+                                     w.raised_ts DESC NULLS LAST, w.id DESC
+                            LIMIT 1) END,
+                       'hot', CASE WHEN COALESCE(a.n, 0) > 0 AND b.grid_cols IS NOT NULL THEN (
+                           SELECT jsonb_object_agg(h.field, h.sev)
+                             FROM (SELECT ${ALERT_FIELD_SQL('w.kind')} AS field,
+                                          CASE WHEN bool_or(w.severity = 'crit') THEN 'crit' ELSE 'warn' END AS sev
+                                     FROM alerts w
+                                    WHERE w.host = d.name AND w.state IN ('active', 'clearing')
+                                      AND w.severity IS NOT NULL
+                                    GROUP BY 1) h
+                            WHERE h.field IS NOT NULL AND COALESCE(b.grid_fields, '[]'::jsonb) ? h.field) END,
+                       'since', CASE WHEN d.id IS NOT NULL AND ${deviceStatusSql('d')} = 'down'
+                                     THEN to_jsonb(CASE WHEN d.reach_state = 'down' THEN d.reach_since_ts
+                                                        ELSE d.last_seen_ts END) END,
                        -- Slice 22: a BOOLEAN, not an identity - clause 1
                        -- still holds, the display learns "shape s1 is in
                        -- maintenance" and never which device that is. The
@@ -4784,7 +4836,7 @@ export const OPS = {
     /**
      * The fleet Thresholds page's read: the same rows, with sensor-scoped
      * ones RESOLVED to what they govern. "code 3V92" is a fact nobody can
-     * act on; "FW-1 Memory: Real Memory Metrics" answers the question that
+     * act on; "fw-edge Memory: Real Memory Metrics" answers the question that
      * exposed this gap (2026-08-27: eleven mem mutes, none attributable
      * from the page that listed them). Codes are minted fleet-unique, so
      * the join is exact; LEFT, so an override whose sensor is gone still

@@ -181,9 +181,9 @@
                             <th class="num" title="the lowest MOS in the last 24 hours">24 h low</th>
                             <th class="num" title="the worse direction of each, from the last voice test">loss / jitter</th>
                             <th class="num" title="when the voice test last ran">voice ran</th>
-                            <th class="num" title="the last throughput test, toward the site and from it">Mb/s to / from</th>
-                            <th class="num" title="against the throughput test before it, the direction that moved most">vs before</th>
-                            <th class="num" title="latency under the throughput test's load, unmarked">loaded ms</th>
+                            <th class="num" title="the last bandwidth test, toward the site and from it">Mb/s to / from</th>
+                            <th class="num" title="against the bandwidth test before it, the direction that moved most">vs before</th>
+                            <th class="num" title="latency under the bandwidth test's load, unmarked">loaded ms</th>
                             <th class="num" title="when the bandwidth test last ran">bandwidth ran</th></tr></thead>
                         <tbody></tbody>
                     </table>
@@ -1150,7 +1150,7 @@
                             <option value="svc-http" selected>a web page or endpoint (http, https)</option>
                             <option value="svc-tcp">a TCP port</option>
                             <option value="path-voice">a voice path - an iperf3 responder at a site</option>
-                            <option value="path-tput">a throughput path - an iperf3 responder at a site</option>
+                            <option value="path-tput">a bandwidth path - an iperf3 responder at a site</option>
                         </select></span>
                         <span class="pair"><label for="svc-name">name</label>
                         <input type="text" id="svc-name" maxlength="80" autocomplete="off" placeholder="blank: named after its address"></span>

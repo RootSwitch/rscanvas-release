@@ -147,7 +147,7 @@ export function deviceForAddress(address: string | null, byAddress: ReadonlyMap<
  * The header's hostname was the only source, so a sender that names none
  * stored an empty host - a MikroTik with its remote action left at the
  * default sends bare "topics message" text with no header at all (the
- * operator's CRS317-Core, 2026-09-28). The Logs page's host column was blank
+ * operator's core switch, 2026-09-28). The Logs page's host column was blank
  * and `host:` could not find it, and an event rule firing on such a line
  * raised its alert against the bare address, outside the device's window,
  * mute and notify policy - the trap defect again, by the other door.

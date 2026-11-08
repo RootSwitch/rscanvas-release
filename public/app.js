@@ -2838,12 +2838,12 @@ async function setTracked(e, tracked) {
 const SVC_DOWN = new Set(['timeout', 'refused', 'unreachable', 'dns', 'tls-expired', 'tls-name', 'tls-untrusted',
     'tls-error', 'wrong-status', 'other-host-redirect', 'address-refused', 'reset', 'error']);
 const SVC_RULE_LABEL = new Map([['svc-down', 'down'], ['svc-content', 'content'], ['svc-ms', 'response time'], ['svc-cert', 'certificate'],
-    ['path-down', 'no answer'], ['path-loss', 'loss'], ['path-jitter', 'jitter'], ['path-mos', 'MOS'], ['path-tput', 'throughput']]);
+    ['path-down', 'no answer'], ['path-loss', 'loss'], ['path-jitter', 'jitter'], ['path-mos', 'MOS'], ['path-tput', 'bandwidth']]);
 
 function svcTarget(e) {
     const x = e.extra || {};
     if (e.kind === 'path-tput') {
-        return `throughput to ${x.host || 'this device'}:${x.port}, ${x.durationS} s each way, `
+        return `bandwidth to ${x.host || 'this device'}:${x.port}, ${x.durationS} s each way, `
             + (x.mode !== 'max' ? `capped at ${x.capMbps} Mb/s`
                 : x.windowStart === 0 && x.windowEnd === 24 ? 'uncapped, any hour'
                 : `uncapped, only ${x.windowStart}:00 to ${x.windowEnd}:00`);
@@ -2892,7 +2892,7 @@ function svcLines(e) {
     const ok = e.tracked && e.check?.outcome === 'ok';
     if (e.kind === 'path-tput') {
         const how = x.mode === 'max' ? `max, ${svcHours(x)}` : `capped ${x.capMbps} Mb/s`;
-        if (!ok) return [`throughput, ${how}`];
+        if (!ok) return [`bandwidth, ${how}`];
         return [`to / from the site · ${how}`,
             `ms: ${svcNum(e.lv_v4)} idle · ${svcNum(e.lv_v2)} loaded · ${svcNum(e.lv_v3)} EF`];
     }
@@ -4191,7 +4191,7 @@ async function showDevice(name) {
     // guard turned it into a deadlock: an orphaned threshold form blocked
     // the very render that would have removed it, freezing every later
     // device page at "loading..." wearing the previous device's body.
-    // Found on DC-2, dressed in FW-1's interfaces, with the day-old gear
+    // Found on a DC wearing the firewall's interfaces, with the day-old gear
     // form visible in the operator's own screenshot. Clearing both
     // containers drops the orphaned editors AND the stale content in one
     // move - a loading page shows loading, never the last device's
@@ -6707,10 +6707,10 @@ function renderDashServices(checks) {
         if (v && v.loss !== null) lj.title = `loss worse ${v.lossDir === 'from' ? 'from' : 'toward'} the site, jitter worse ${v.jitterDir === 'from' ? 'from' : 'toward'} it`;
         const mbps = !t ? cell('-', 'num muted')
             : cell(`${t.to !== null ? `${svcNum(t.to)} / ${svcNum(t.from)}` : t.why}${more(s.tputMore)}`, `num ${SVC_CELL[t.state]}`);
-        if (t) mbps.title = `${t.name}${s.tputMore > 0 ? ` - the slowest of ${s.tputMore + 1} throughput tests` : ''}`;
+        if (t) mbps.title = `${t.name}${s.tputMore > 0 ? ` - the slowest of ${s.tputMore + 1} bandwidth tests` : ''}`;
         const dT = cell(!t || t.delta === null ? ''
             : Math.round(t.delta) === 0 ? 'same' : `${t.delta > 0 ? '▲' : '▼'} ${Math.abs(Math.round(t.delta))}% ${t.deltaDir}`, 'num muted small');
-        if (t && t.delta !== null) dT.title = `against the throughput test before it, ${t.deltaDir === 'to' ? 'toward' : 'from'} the site`;
+        if (t && t.delta !== null) dT.title = `against the bandwidth test before it, ${t.deltaDir === 'to' ? 'toward' : 'from'} the site`;
         const loaded = cell(t && t.loadedMs !== null ? svcNum(t.loadedMs) : '', 'num');
         if (t && t.loadedMs !== null) {
             loaded.title = `idle ${svcNum(t.idleMs)} ms, under load ${svcNum(t.loadedMs)} ms, under load marked EF ${svcNum(t.efMs)} ms`;
@@ -8314,7 +8314,7 @@ function renderThresholds(data) {
         const tr = rowEl([
             cell(thScopeLabel(o)), cell(o.kind),
             // A code is a key, not an answer. Eleven mem mutes listed as
-            // bare codes left "is FW-1 muted?" unanswerable from the page
+            // bare codes left "is fw-edge muted?" unanswerable from the page
             // that knew (2026-08-27) - so code rows now name their sensor,
             // and a row whose sensor is gone says so instead of hiding it.
             cell(o.code

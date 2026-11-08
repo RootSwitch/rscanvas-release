@@ -47,10 +47,10 @@ eq(raiseBody({ kind: 'temp', label: 'sw1 Temp', severity: 'crit', value: 58, thr
 
 {
     const body = raiseBody({
-        kind: 'device-down', label: 'U7-Pro-XG (a.b.c.d) device',
+        kind: 'device-down', label: 'ap-yard (a.b.c.d) device',
         severity: 'crit', value: null, threshold: null, unit: '',
     });
-    eq(body, 'U7-Pro-XG (a.b.c.d) device is crit: not answering SNMP polls (if it still answers ping, '
+    eq(body, 'ap-yard (a.b.c.d) device is crit: not answering SNMP polls (if it still answers ping, '
         + 'suspect the agent or its credential; if not, the device or the network).',
         'a down device reads as a plain statement of what failed, and claims nothing it has not measured');
     if (!body.includes('--')) ok('and carries no "--" placeholders - the bug this module exists for');

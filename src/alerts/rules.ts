@@ -514,7 +514,7 @@ const round2 = (v: number): number => Math.round(v * 100) / 100;
  * reading on its end ("GPU 287 W"), and this cut it at the first space before
  * a digit, dash or dot; here `display` is the entity's name alone, so the cut
  * only ever ate the name. A C9300's two supplies and three fans all alerted
- * as "Switch" ("Switch 1 - Power Supply B"), and production's CRS317 fans
+ * as "Switch" ("Switch 1 - Power Supply B"), and a MikroTik switch's fans
  * would have as "Fan", its NVMe sensors as "Sensor" - the number is what
  * tells them apart. Found by the Cisco supply and fan drill on the lab box.
  */
@@ -790,13 +790,13 @@ export function evaluate(doc: ScanDoc, config: RulesConfig): Condition[] {
             if (rateLv) {
                 const t = s.tput ?? null;
                 if (frozenAll || t === null) {
-                    out.push({ key: `svc:${code}:tput`, severity: null, frozen: !(frozenAll && quiet), kind: 'path-tput', host, code, label: `${name} throughput`, value: null, threshold: null, unit: 'Mbps' });
+                    out.push({ key: `svc:${code}:tput`, severity: null, frozen: !(frozenAll && quiet), kind: 'path-tput', host, code, label: `${name} bandwidth`, value: null, threshold: null, unit: 'Mbps' });
                 } else {
                     const [v, dir] = t.mbpsFrom < t.mbpsTo ? [t.mbpsFrom, 'from the site'] : [t.mbpsTo, 'toward the site'];
                     const [sev, thr] = levelSeverity('path-tput', v, rateLv);
                     out.push({
                         key: `svc:${code}:tput`, severity: sev, frozen: false, kind: 'path-tput', host, code,
-                        label: `${name} throughput ${dir}`, value: round2(v), threshold: thr, unit: 'Mbps',
+                        label: `${name} bandwidth ${dir}`, value: round2(v), threshold: thr, unit: 'Mb/s',
                     });
                 }
             }

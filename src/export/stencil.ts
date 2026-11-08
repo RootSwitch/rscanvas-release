@@ -82,7 +82,7 @@ function isVirtualCpu(cpu: string | null | undefined): boolean {
 /**
  * MikroTik ships routers, switches, firewalls and access points, and every one
  * of them reports the same "RouterOS" software. THE MODEL IS THE ANSWER, and
- * it is right there in sysDescr: "RouterOS CRS317-1G-16S+".
+ * it is right there in sysDescr: "RouterOS CRS326-24G-2S+".
  *
  * This is the order bug in the ported original: its rule list tested
  * /routeros|mikrotik/ under `router` BEFORE the switch rule, so every CRS - a
@@ -105,7 +105,7 @@ function mikrotikModel(hay: string): string | null {
 
 /**
  * UniFi is the same shape of problem with a cleaner answer: the model prefix
- * is the product line, and sysDescr carries it ("U6-Enterprise 6.8.2.15592").
+ * is the product line, and sysDescr carries it ("U6-Lite 6.8.2.15592").
  */
 function unifiModel(hay: string): string | null {
     if (/\bu[67][a-z]*-|\buap[- ]|\buap\b/.test(hay)) return 'access point';
@@ -155,7 +155,7 @@ export function guessStencil(e: StencilEvidence): string {
         return m ?? '';
     }
     // UniFi is NOT gated behind a vendor word, and that is not sloppiness -
-    // it is what the real strings force. A UniFi sysDescr reads "U6-Enterprise
+    // it is what the real strings force. A UniFi sysDescr reads "U6-Lite
     // 6.8.2.15592": no "unifi", no "ubiquiti", nothing but the model. The
     // parent identifies the family by sysObjectID prefix 41112 instead, which
     // this application polls and does not store. So the model patterns run on

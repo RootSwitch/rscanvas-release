@@ -1,11 +1,11 @@
-# Known issues, as of 0.1.0-alpha.13
+# Known issues, as of 0.1.0-beta.1
 
 Written 2026-09-15 for the first alpha and revised 2026-09-26, 2026-09-28,
-2026-09-30, 2026-10-01, 2026-10-03, 2026-10-08, 2026-10-17, 2026-10-21, 2026-10-23, 2026-10-25 and 2026-10-31 for the second to the thirteenth. Everything here is
+2026-09-30, 2026-10-01, 2026-10-03, 2026-10-08, 2026-10-17, 2026-10-21, 2026-10-23, 2026-10-25, 2026-10-31 and 2026-11-08 for the second alpha to the first beta. Everything here is
 known, and apart from the section that records what was fixed and measured,
 unbuilt; nothing here is hidden behind a feature that pretends to work. Grouped by
 how much it would cost someone using the software. `CHANGELOG.md` lists
-what each alpha fixed.
+what each release fixed.
 
 On 2026-10-30 every open item was triaged for the first beta, by the
 operator's ruling: each is either **accepted for beta** - it ships as
@@ -149,6 +149,11 @@ below.
   Loads are drawn busiest first so a tile keeps to one line, and a
   card's place moves with its load; each card is named on the device
   page.
+- **A long word is cut on a wall tile** (beta.1). Hardware, a
+  port's or a disk's name and an address stop at 20 characters, the rest
+  on hover - which a screen with no pointer never shows. A processor's
+  name is shortened first, so most fit; a virtual machine's reads "QEMU
+  Virtual CPU ver...".
 - **A device is added by its IP address** (alpha.13; accepted for beta).
   Names are not looked up, when it is added or afterwards; the add form
   says so when given one. A device that moves gets its new address from
@@ -289,7 +294,7 @@ service checks is a feature for after it.
   were not captured; such an error now freezes the test's rules rather
   than reading as the responder down, and every change of a check's
   outcome is logged with its reason, so the next one will say what it was.
-- **Throughput tests, as built.** One TCP stream each way:
+- **Bandwidth tests, as built.** One TCP stream each way:
   a path faster than one stream can fill reads low, and there is no
   setting for more yet. Nothing measures past the RSCanvas box's own link.
   An uncapped test on the lab's 1 Gb LAN did not move the 30,000-entity
@@ -297,9 +302,15 @@ service checks is a feature for after it.
   slow WAN link - where the test and the site's polling share the
   bottleneck - is unmeasured, and a site's devices could read degraded
   for the length of the test; the intended answer (hold degraded during
-  the window) waits for that measurement. A paused throughput test resumed
+  the window) waits for that measurement. A paused bandwidth test resumed
   later is not re-judged against the hour's budget. Latency under load is
   on the card, not charted, and raises no alert of its own.
+- **A link that drops and returns between two polls** raises nothing from
+  the interface alerts, which see only the state each poll finds. A switch
+  that sends syslog logs every drop, and a log rule limited to it catches
+  each one (`docs/WHAT-IT-WATCHES.md`, gaps). Reading the interface's own
+  change time to see the drops a poll missed is planned for after the
+  first beta.
 
 ## Tests and drills owed
 

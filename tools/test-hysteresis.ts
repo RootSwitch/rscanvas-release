@@ -18,10 +18,10 @@ const CFG: MachineConfig = { raiseScans: 2, clearScans: 2, missingScans: 3 };
 const T0 = new Date('2026-08-18T00:00:00Z');
 const tick = (n: number): Date => new Date(T0.getTime() + n * 30_000);
 
-/** A temperature reading against warn 45, exactly the MPC4 shape. */
+/** A temperature reading against warn 45, exactly the shape a mini PC drew. */
 const temp = (value: number): Condition => ({
-    key: 'temp:MPC4:composite', severity: value >= 45 ? 'warn' : null, frozen: false,
-    kind: 'temp', host: 'MPC4', code: 'MPC4C', label: 'MPC4 Temp: Composite',
+    key: 'temp:node-4:composite', severity: value >= 45 ? 'warn' : null, frozen: false,
+    kind: 'temp', host: 'node-4', code: 'NODE4C', label: 'node-4 Temp: Composite',
     value, threshold: 45, unit: 'C',
 });
 
@@ -88,7 +88,7 @@ eq('if-discards has NO band, deliberately', insideClearBand('if-discards', 0.1, 
     }
 }
 
-console.log('\nthe MPC4 replay - 45.85 / 44.85 / 45.85 / 44.85 ..., the shape that cleared five times:');
+console.log('\nthe mini PC replay - 45.85 / 44.85 / 45.85 / 44.85 ..., the shape that cleared five times:');
 {
     const seq = [45.85, 45.85, 44.85, 44.85, 45.85, 45.85, 44.85, 44.85, 45.85, 45.85, 44.85, 44.85].map(temp);
     const r = run(seq);

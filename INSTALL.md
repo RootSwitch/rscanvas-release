@@ -7,7 +7,7 @@ exists and is less exercised.
 ## What you need
 
 - A Linux box you have root on. Processor and memory go a long way: a
-  virtual machine with 4 vCPUs and 4 GB of memory (on a Xeon W-1290 host)
+  virtual machine with 4 vCPUs and 4 GB of memory (on a 10-core Xeon host)
   polled the full 30,000-entity test fleet every 30 seconds using under a
   tenth of its CPU. RSCanvas itself used about 400 MB, and 2.9 GB of memory
   stayed free. The lab's 4-core N150 mini PCs run the same fleet too.
@@ -253,7 +253,7 @@ RSCanvas reach it", not "can that site".
   and cap what any client may ask for (`sudo systemctl edit iperf3`, then
   add `--server-bitrate-limit` to the `ExecStart` line: `1M` if the
   responder serves voice tests only - a call needs 64 kbps - or the rate
-  your throughput tests prove, and no limit for an uncapped one). Add the
+  your bandwidth tests prove, and no limit for an uncapped one). Add the
   responder to RSCanvas as a device with ping at least: the MOS takes its
   delay from the device's ping round trip. A responder that requires a
   login is not supported yet.
@@ -305,7 +305,7 @@ RSCanvas reach it", not "can that site".
   The estimate covers the network's share of call quality only. A bad
   headset, echo, or another codec is outside it (G.729's best is about
   4.1). A test whose responder has no ping round trip shows no MOS.
-- **A throughput test** sends TCP to the same kind of responder for ten
+- **A bandwidth test** sends TCP to the same kind of responder for ten
   seconds each way (after two of slow start), hourly by default. CAPPED,
   the default, holds each way to a rate you give - it proves the site can
   still get that much without taking the link from the people using it.
@@ -315,7 +315,7 @@ RSCanvas reach it", not "can that site".
   Outside its hours an uncapped test is simply not run. Beside each call
   two streams of pings measure the
   latency the load causes - unmarked, which is bufferbloat, and marked EF,
-  which is whether your QoS keeps voice out of that queue. Throughput
+  which is whether your QoS keeps voice out of that queue. Bandwidth
   tests run ONE AT A TIME across the whole install, ten seconds apart, and
   no voice test runs beside one; a set of them that cannot fit in an hour
   is refused when you save it, with the numbers. The test cannot measure

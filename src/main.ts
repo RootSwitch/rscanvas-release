@@ -414,8 +414,8 @@ function checkState(r: { extra?: unknown; lv_ts?: unknown; lv_v5?: unknown }): {
 function checkTarget(kind: CheckKind, def: CheckDef): string {
     if (kind === 'path-tput') {
         const d = def as ThroughputCheckDef;
-        return `throughput ${d.host ?? 'device address'}:${d.port}, ${d.durationS} s each way, `
-            + (d.mode !== 'max' ? `capped at ${d.capMbps} Mbps`
+        return `bandwidth ${d.host ?? 'device address'}:${d.port}, ${d.durationS} s each way, `
+            + (d.mode !== 'max' ? `capped at ${d.capMbps} Mb/s`
                 : d.windowStart === 0 && d.windowEnd === 24 ? 'uncapped any hour'
                 : `uncapped ${d.windowStart}:00-${d.windowEnd}:00`);
     }

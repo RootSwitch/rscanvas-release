@@ -235,7 +235,7 @@ console.log('alerting engine\n');
 {
     // The number is the part that tells two sensors apart: the cut ported
     // from the parent turned all five of a C9300's supplies and fans into
-    // "Switch", and a CRS317's two fans into "Fan".
+    // "Switch", and a MikroTik switch's two fans into "Fan".
     const cs = evaluate({ metrics: [
         { code: 'p', host: 'c9300', kind: 'state', value: 1, display: 'Switch 1 - Power Supply B' },
         { code: 'f', host: 'c9300', kind: 'state', value: 1, display: 'Switch 1 - FAN - T1 2' },

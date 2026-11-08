@@ -225,8 +225,9 @@ export const VENDORS: Vendor[] = [
         // vendor-specific. Values in tenths of a degree; not all models have
         // them. Fan tachs are present on fanned models and simply absent
         // (GET returns nothing, no sensor created) on fanless boards -
-        // verified in the parent against CRS317 (3990/3960 rpm, no board
-        // sensor) and the fanless CRS309 (neither).
+        // verified in the parent against a 16-port MikroTik switch
+        // (3990/3960 rpm, no board sensor) and a fanless 8-port one
+        // (neither).
         //
         // The mtxrHealth table at .3.100 also carries sfp-temperature,
         // fan-state, psu1-state and psu2-state, and all are DELIBERATELY NOT
@@ -516,7 +517,7 @@ export function sensorSample(
 // renumbers hrDeviceIndex and hrStorage indexes across reboots and updates,
 // at which point the pinned OIDs answer nothing and the reading dies
 // forever. The operator's DCs proved it twice over - prod lost CPU on both
-// domain controllers in one patch afternoon, and the demo's DC-3 lost every
+// domain controllers in one patch afternoon, and one of them lost every
 // hr sensor at one shared timestamp (INVESTIGATION follow-up, same day).
 // The sensor backfill cannot heal it (discover-if-NONE, so it never runs
 // again) and rediscover cannot either (ON CONFLICT DO NOTHING, so the stale

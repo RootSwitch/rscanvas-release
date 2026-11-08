@@ -5,8 +5,8 @@
 // `crypto.scryptSync` in `hashPassword` and `verifyPassword`
 // (server/auth.js:19 and :33 in SNMPCanvas and SyslogCanvas, :20 and :34 in
 // AlertCanvas and LaunchCanvas). At the configured N=16384, r=8, p=1 that is a
-// measured 30ms of blocked event loop per call, median of nine on a Xeon
-// W-1290. `verifyPassword` runs on POST /api/login, which an unauthenticated
+// measured 30ms of blocked event loop per call, median of nine on a 10-core
+// Xeon. `verifyPassword` runs on POST /api/login, which an unauthenticated
 // caller can drive, and the timing pad against DUMMY_HASH means a request for a
 // non-existent user costs exactly the same by design, so there is no cheap
 // path. In SNMPCanvas the loop it blocks is also the poll loop.

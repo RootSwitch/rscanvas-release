@@ -29,8 +29,16 @@ export const PREF_SPEC = {
     gap: { def: 8, parse: (v) => clampNum(v, 0, 40, 8) },
     pad: { def: 6, parse: (v) => clampNum(v, 2, 24, 6) },
     minh: { def: 0, parse: (v) => clampNum(v, 0, 400, 0) },
-    scale: { def: 100, parse: (v) => clampNum(v, 60, 220, 100) },
-    align: { def: 'split', parse: (v) => (v === 'center' ? 'center' : 'split') },
+    // 'auto' (2026-10-31, IDEAS-2026-10-31-WALL item 1) fits the text to
+    // the screen - chooseLayout below; a number is a size set by hand. The
+    // ceiling rose with it from 220% to 300%, auto's own.
+    scale: { def: 'auto', parse: (v) => (v === 'auto' ? 'auto' : clampNum(v, 60, 300, 100)) },
+    // 'center' - names and values together, the block centred - is the
+    // default since 2026-10-31 (item 2): spread across a wide tile, a name
+    // and its value sat 200px apart. 'split' keeps the old layout.
+    align: { def: 'center', parse: (v) => (v === 'split' ? 'split' : 'center') },
+    // A thin bar under a percentage (item 7): off unless asked for.
+    bars: { def: 'off', parse: (v) => (v === 'on' ? 'on' : 'off') },
     icon: { def: 40, parse: (v) => clampNum(v, 16, 96, 40) },
     // Where the device icon sits. 'side' is slice 32's original mockup - a
     // column beside the readings, one centred title line. 'top' stacks it
@@ -143,6 +151,136 @@ export function fmtAge(ms) {
 }
 
 /**
+ * A rate on a wall tile, in WHOLE numbers (2026-10-31, the operator: traffic
+ * "jumps around in length as decimal points come and go"). "7 Mb/s",
+ * "158 kb/s", "340 Mb/s"; only Gb/s under ten keeps a decimal, so a tile
+ * never reads "1 Gb/s" for 1.4. At most eight characters - "999 Mb/s" -
+ * which the wall reserves whatever the reading, so a rate crossing 10 or
+ * 100 changes its digits and nothing else on the screen.
+ */
+export function fmtWallBps(bps) {
+    const n = Number(bps);
+    if (bps === null || bps === undefined || !Number.isFinite(n) || n < 0) return '';
+    if (n >= 9.95e9) return `${Math.round(n / 1e9)} Gb/s`;
+    if (n >= 999.5e6) return `${(n / 1e9).toFixed(1)} Gb/s`;
+    if (n >= 999.5e3) return `${Math.round(n / 1e6)} Mb/s`;
+    if (n >= 999.5) return `${Math.round(n / 1e3)} kb/s`;
+    return `${Math.round(n)} b/s`;
+}
+
+/** The same, for a value already in Mb/s (the bandwidth test). */
+export const fmtWallMbps = (mbps) => (mbps === null || mbps === undefined ? '' : fmtWallBps(Number(mbps) * 1e6));
+
+/** The longest text value a tile shows, in characters (2026-10-31): a
+ *  hardware string ran to 45 and made one tile the width of the screen. A
+ *  longer value is cut with an ellipsis, whole on hover. */
+export const TEXT_CAP = 20;
+
+/**
+ * A processor's or device's model, without the parts that only make it
+ * long: "Intel(R) Xeon(R) E-2288G CPU @ 3.70GHz" is "Intel Xeon E-2288G",
+ * "AMD Ryzen 9 7950X 16-Core Processor" is "AMD Ryzen 9 7950X", and
+ * "AMD Ryzen 5 3500U with Radeon Vega Mobile Gfx" is "AMD Ryzen 5 3500U".
+ * "CPU" and "Processor" go only from the END, so "QEMU Virtual CPU version
+ * 2.5+" keeps its words; a switch's model passes through untouched.
+ */
+export function shortHardware(raw) {
+    return String(raw ?? '')
+        .replace(/\((R|TM)\)/gi, '')
+        .replace(/\s*@\s*[\d.]+\s*[GM]Hz.*$/i, '')
+        .replace(/\s+with\s+Radeon\b.*$/i, '')
+        .replace(/\s+(CPU|Processor)\s*$/i, '')
+        .replace(/\s+\d+-Core\b/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .trim();
+}
+
+/** How long a state has lasted, as a down tile says it: "40s", "12m",
+ *  "5h", "10d". fmtAge's hours run on forever, which a down printer's
+ *  "240h" showed is the wrong unit past a couple of days. */
+export function fmtSince(ms) {
+    const s = Math.max(0, Math.round(ms / 1000));
+    if (s < 90) return `${s}s`;
+    if (s < 5400) return `${Math.round(s / 60)}m`;
+    if (s < 172800) return `${Math.round(s / 3600)}h`;
+    return `${Math.floor(s / 86400)}d`;
+}
+
+/**
+ * THE WORST ALERT, IN A WORD (2026-10-31, IDEAS-2026-10-31-WALL item 5).
+ * A tile said "1 alert"; a wall is read from across a room, where nothing
+ * is clicked, so the line names what is wrong. One word or two per alert
+ * kind - never a name, a port or a log line, which the payload does not
+ * carry either - plus the reading when the board allows the value it
+ * belongs to (the server sends it only then).
+ */
+export const ALERT_WORDS = {
+    'device-down': 'down', reboot: 'restarted', 'device-change': 'changed', 'ping-loss': 'ping loss',
+    cpu: 'CPU', mem: 'memory', disk: 'disk', temp: 'temp', 'temp-change': 'temp rising', fan: 'fan',
+    'fan-stopped': 'fan stopped', power: 'power', util: 'load', battery: 'battery', runtime: 'runtime',
+    meter: 'voltage', state: 'power state', 'if-down': 'link down', 'if-util': 'traffic',
+    'if-errors': 'errors', 'if-discards': 'discards', 'svc-down': 'check down', 'svc-content': 'check content',
+    'svc-ms': 'slow check', 'svc-cert': 'certificate', 'path-down': 'no responder', 'path-loss': 'voice loss',
+    'path-jitter': 'jitter', 'path-mos': 'MOS', 'path-tput': 'bandwidth', event: 'log', watchdog: 'watchdog',
+};
+
+/** An alert's reading in the unit it carries, as short as a tile wants it. */
+export function fmtAlertValue(value, unit) {
+    const v = Number(value);
+    if (value === null || value === undefined || !Number.isFinite(v)) return '';
+    const u = String(unit ?? '');
+    if (u === '%') return `${Math.round(v)}%`;
+    if (u === 'C' || u === 'degc') return `${Math.round(v)}C`;
+    if (u === 'pps') return `${Math.round(v * 10) / 10}/s`;
+    if (u === 'ms') return `${Math.round(v)} ms`;
+    if (u === 'days') return `${Math.floor(v)}d`;
+    if (u === 'Mb/s') return `${v >= 10 ? Math.round(v) : Math.round(v * 10) / 10} Mb/s`;
+    const n = Math.abs(v) >= 100 ? Math.round(v) : Math.round(v * 10) / 10;
+    return u === '' ? String(n) : `${n} ${u}`;
+}
+
+/**
+ * The line under a tile's readings when it has alerts, or null: the worst
+ * alert's word, its reading, and how many more - "CPU 97%", "link down +1".
+ * A down device's own down alert is not repeated: its status line already
+ * says it (statusLine), so only the rest are counted, and a down device
+ * with nothing else open gets no alert line at all. A payload without the
+ * worst alert (an older server) falls back to the count.
+ */
+export function alertLine(shape) {
+    const n = Number(shape.alerts) || 0;
+    if (n <= 0) return null;
+    const w = shape.worst;
+    const notUp = (shape.status ?? null) !== 'up';
+    if (!w || typeof w.kind !== 'string') return { text: `${n} alert${n === 1 ? '' : 's'}`, sev: 'warn' };
+    if (notUp && w.kind === 'device-down') {
+        return n > 1 ? { text: `+${n - 1} more`, sev: 'warn' } : null;
+    }
+    const word = Object.hasOwn(ALERT_WORDS, w.kind) ? ALERT_WORDS[w.kind] : 'alert';
+    const value = fmtAlertValue(w.value, w.unit);
+    const text = `${word}${value === '' ? '' : ` ${value}`}${n > 1 ? ` +${n - 1}` : ''}`;
+    return { text, sev: w.sev === 'crit' ? 'crit' : 'warn' };
+}
+
+/**
+ * What a tile that is not up says instead of its readings (item 4), or null
+ * for an up device. Slice 37 ruled that a not-up device's blanks were the
+ * message - a dead device must not look like one with nothing to say - and
+ * the ruling stands; its FORM changed, because a column of empty labels for
+ * fields the device never had (a ping-only printer listing CPU, mem, GPU)
+ * made the dead device the largest tile on the wall. One line says it.
+ */
+export function statusLine(shape, now = Date.now()) {
+    const status = shape.status ?? null;
+    if (status === 'up') return null;
+    if (status === 'pending') return 'pending first contact';
+    if (status !== 'down') return 'no reading';
+    const word = shape.transient ? 'off' : 'down';
+    const since = shape.since ? Date.parse(shape.since) : NaN;
+    return Number.isFinite(since) ? `${word} ${fmtSince(now - since)}` : word;
+}
+
+/**
  * The text field keys one tile will actually render, in declared order.
  * ONE source of truth: gridTile draws exactly this list, and the layout
  * arithmetic below counts it - the two can no longer disagree about what a
@@ -161,21 +299,41 @@ export function fmtAge(ms) {
  * render site).
  */
 export function visibleFields(shape, declared, blanks) {
-    const showEmpty = blanks === 'show' || (shape.status ?? null) !== 'up';
+    // A device that is not up shows its status line instead (statusLine):
+    // no field slots at all, since 2026-10-31.
+    if ((shape.status ?? null) !== 'up') return [];
     return declared.filter((k) => {
         if (k === 'stencil') return false;
-        if (showEmpty) return true;
+        if (blanks === 'show') return true;
         const v = shape.fields ? shape.fields[k] : undefined;
         return v !== undefined && v !== null;
     });
 }
 
-/** Text lines one tile renders: its visible fields plus the alert count
- *  line, which is a row of the body grid like any other (slice 40b). */
+/**
+ * What one tile renders, in the two kinds of line the height model needs
+ * apart: `f`, its readings, which fold into the reading columns; and `w`,
+ * the WIDE lines - the status line of a tile that is not up and the alert
+ * line - which span the tile whatever the columns. Counting the alert line
+ * as a reading (as until 2026-10-31) undercounted it on a two-column tile.
+ */
 export function tileLineCount(shape, declared, blanks) {
-    return visibleFields(shape, declared, blanks).length
-        + (Number(shape.alerts) > 0 ? 1 : 0);
+    const shown = visibleFields(shape, declared, blanks);
+    const text = shown.filter((k) => TEXT_FIELDS.has(k)).length;
+    return {
+        f: shown.length - text,
+        w: text + (statusLine(shape) === null ? 0 : 1) + (alertLine(shape) === null ? 0 : 1),
+    };
 }
+
+/**
+ * The fields whose values are WORDS, not readings (2026-10-31): a model, a
+ * port's name, a disk's name, an address. Each takes a line of its own
+ * under the readings - "hw  Intel Xeon E-2288G" - cut at TEXT_CAP, so the
+ * readings' value column stays as narrow as a number. Sharing that column,
+ * one processor name pushed every "32C" a hardware name's width from "temp".
+ */
+export const TEXT_FIELDS = new Set(['address', 'hardware', 'topif', 'fsname']);
 
 // The glance tile's vertical anatomy, mirroring wall.css: the label is 16px
 // at line-height 1.25, a field line is 12.5px at 1.35, both multiplied by
@@ -214,15 +372,52 @@ export function pickFcols(textFieldCount) {
     return 3;
 }
 
+/**
+ * One tile's height. `lines` is tileLineCount's { f, w }, or a bare number
+ * of readings (the older callers' and the tests' shorthand).
+ *
+ * EVERYTHING SCALES WITH THE TEXT since 2026-10-31: the padding and the
+ * icon are drawn as calc(... * var(--gw-scale)) in wall.css, so the height
+ * model multiplies them here too. At 100% nothing changed.
+ */
 function tileHeight(lines, dials) {
-    const rows = Math.ceil(Math.max(0, lines) / Math.max(1, dials.fcols));
+    const f = typeof lines === 'number' ? lines : (lines?.f ?? 0);
+    const w = typeof lines === 'number' ? 0 : (lines?.w ?? 0);
+    const rows = Math.ceil(Math.max(0, f) / Math.max(1, dials.fcols)) + Math.max(0, w);
     // iconH is the top-positioned icon's spend (0 when the icon sits beside
     // the readings, where it costs width the guards already price in). It
     // is charged to every tile: an icon-less tile on an icon-top wall reads
     // slightly taller than it is, which only ever errs toward fitting.
-    const h = LABEL_H * dials.scale + rows * LINE_H * dials.scale
-        + 2 * dials.pad + TILE_SLACK + (dials.iconH ?? 0);
+    // iconSide is the icon BESIDE the readings, which spans the body's rows:
+    // the body is as tall as the taller of its lines and its icon. Left out
+    // until 2026-10-31, a two-reading tile came out 7px under its real
+    // height at 115%, and a board of nine sections scrolled by 16px at a
+    // size the arithmetic said fitted.
+    const body = Math.max(rows * LINE_H * dials.scale, (dials.iconSide ?? 0) * dials.scale);
+    const h = LABEL_H * dials.scale + body
+        + 2 * dials.pad * dials.scale + TILE_SLACK + (dials.iconH ?? 0) * dials.scale;
     return Math.max(dials.minh, h);
+}
+
+/** A section head's height at a text scale: its words grow, its margins
+ *  do not. */
+const headerH = (scale) => HEADER_H + 17 * (scale - 1);
+
+/** The narrowest and widest readable tile at a dial set - limits on the
+ *  TEXT measure, so they grow with the text (2026-10-31): a tile whose text
+ *  is twice the size may be twice as wide before it reads as a banner. */
+function tileWidths(dials) {
+    const extra = Math.max(1, dials.fcols) - 1;
+    // textW: the width this board's own text needs at 100% - its widest
+    // reading line, its longest name, the icon beside them - measured by
+    // the wall (2026-10-31). The fixed floor assumed three-letter labels and
+    // no icon, and at 240% "traffic 122 Mb/s" beside an icon was cut to
+    // "122 ..." in a tile the floor called readable.
+    const floor = Math.max(MIN_TILE_W + extra * EXTRA_FCOL_MIN_W, dials.textW ?? 0);
+    return {
+        minW: floor * dials.scale,
+        maxW: Math.max(MAX_TILE_W + extra * EXTRA_FCOL_MAX_W, floor) * dials.scale,
+    };
 }
 
 /**
@@ -244,7 +439,7 @@ export function wallHeightNeeded(sectionLines, cols, dials) {
     let h = CANVAS_PAD;
     const multi = sectionLines.length > 1;
     for (const tiles of sectionLines) {
-        if (multi) h += HEADER_H + SECTION_MARGIN;
+        if (multi) h += headerH(dials.scale) + SECTION_MARGIN;
         for (let i = 0; i < tiles.length; i += cols) {
             const row = tiles.slice(i, i + cols);
             h += Math.max(...row.map((l) => tileHeight(l, dials)));
@@ -276,10 +471,13 @@ export function chooseCols(sectionLines, dials, prevCols = 0) {
     if (n === 0) return 1;
     const W = Math.max(1, dials.width - CANVAS_PAD);
     const H = Math.max(1, dials.height);
-    const minW = MIN_TILE_W + (Math.max(1, dials.fcols) - 1) * EXTRA_FCOL_MIN_W;
-    const maxW = MAX_TILE_W + (Math.max(1, dials.fcols) - 1) * EXTRA_FCOL_MAX_W;
-    const maxCols = Math.max(1, Math.min(Math.floor(W / minW), n));
-    const minCols = Math.max(1, Math.min(Math.ceil(W / maxW), maxCols));
+    const { minW, maxW } = tileWidths(dials);
+    // c tiles and the c - 1 gaps between them share W (the gaps were left
+    // out until 2026-10-31: nine columns at the floor overshot 1080p by
+    // 64px, and values the floor had measured were cut by a few pixels).
+    const gap = Math.max(0, dials.gap ?? 0);
+    const maxCols = Math.max(1, Math.min(Math.floor((W + gap) / (minW + gap)), n));
+    const minCols = Math.max(1, Math.min(Math.ceil((W + gap) / (maxW + gap)), maxCols));
     let ideal = maxCols;   // nothing fits: widest readable grid, least scroll
     for (let c = minCols; c <= maxCols; c++) {
         if (wallHeightNeeded(sectionLines, c, dials) <= H) { ideal = c; break; }
@@ -288,6 +486,81 @@ export function chooseCols(sectionLines, dials, prevCols = 0) {
         return prevCols;
     }
     return ideal;
+}
+
+/** The fewest readable columns that fit at these dials, or 0 if none does. */
+function fittingCols(sectionLines, dials) {
+    const n = sectionLines.reduce((s, t) => s + t.length, 0);
+    if (n === 0) return 1;
+    const W = Math.max(1, dials.width - CANVAS_PAD);
+    const { minW, maxW } = tileWidths(dials);
+    // c tiles and the c - 1 gaps between them share W (the gaps were left
+    // out until 2026-10-31: nine columns at the floor overshot 1080p by
+    // 64px, and values the floor had measured were cut by a few pixels).
+    const gap = Math.max(0, dials.gap ?? 0);
+    const maxCols = Math.max(1, Math.min(Math.floor((W + gap) / (minW + gap)), n));
+    const minCols = Math.max(1, Math.min(Math.ceil((W + gap) / (maxW + gap)), maxCols));
+    for (let c = minCols; c <= maxCols; c++) {
+        if (wallHeightNeeded(sectionLines, c, dials) <= Math.max(1, dials.height)) return c;
+    }
+    return 0;
+}
+
+export const AUTO_SCALE_MAX = 3;      // past 300% a board of three devices reads as a poster
+const SCALE_STEP = 0.05;
+const SCALE_HOLD = 0.15;              // the size a new reading may NOT move the wall by
+
+/**
+ * TEXT SIZE AND COLUMNS TOGETHER (2026-10-31, IDEAS-2026-10-31-WALL item 1).
+ *
+ * The wall never grew with its screen: text at 12.5px times a hand-set
+ * slider, and tiles capped at 340px wide, so a 1920px screen got six or
+ * more columns whatever the board held. Eleven servers at 2560x1440 used
+ * 27% of the height in 12.5px type. With dials.scale 'auto' this asks the
+ * column chooser's question the other way round: the LARGEST scale, from
+ * AUTO_SCALE_MAX down to 1 in 5% steps, at which some readable column
+ * count fits - or, with columns pinned (dials.pinCols), at which that
+ * count fits with tiles still wide enough for their text. Nothing fits at
+ * 100%: 100% and the column chooser's own fallback, scrolling.
+ *
+ * HYSTERESIS on the size as chooseCols has on the columns: the size on
+ * screen (prev.scale) is kept while it still fits and the ideal has grown
+ * by no more than SCALE_HOLD, so a reading arriving on one tile does not
+ * resize the wall; a size that no longer fits is never kept.
+ *
+ * A number for dials.scale is a size set by hand: the old path, unchanged.
+ */
+export function chooseLayout(sectionLines, dials, prev = { cols: 0, scale: 0 }) {
+    const pin = Math.max(0, Math.floor(dials.pinCols ?? 0));
+    const at = (scale) => ({ ...dials, scale });
+    if (dials.scale !== 'auto') {
+        const scale = Number(dials.scale) || 1;
+        return { scale, cols: pin > 0 ? pin : chooseCols(sectionLines, at(scale), prev.scale === scale ? prev.cols : 0) };
+    }
+    const fitsAt = (scale) => {
+        const d = at(scale);
+        if (pin === 0) return fittingCols(sectionLines, d);
+        const W = Math.max(1, dials.width - CANVAS_PAD);
+        const tileW = (W - (pin - 1) * (dials.gap ?? 0)) / pin;
+        if (scale > 1 && tileW < tileWidths(d).minW) return 0;
+        return wallHeightNeeded(sectionLines, pin, d) <= Math.max(1, dials.height) ? pin : 0;
+    };
+    let ideal = 0;
+    for (let i = Math.round((AUTO_SCALE_MAX - 1) / SCALE_STEP); i >= 0; i--) {
+        const s = Math.round((1 + i * SCALE_STEP) * 100) / 100;
+        if (fitsAt(s) > 0) { ideal = s; break; }
+    }
+    if (ideal === 0) return { scale: 1, cols: pin > 0 ? pin : chooseCols(sectionLines, at(1), prev.scale === 1 ? prev.cols : 0) };
+    const scale = prev.scale >= 1 && prev.scale <= ideal && ideal - prev.scale <= SCALE_HOLD + 1e-9 && fitsAt(prev.scale) > 0
+        ? prev.scale : ideal;
+    if (pin > 0) return { scale, cols: pin };
+    // The columns at the chosen size: chooseCols with its own hysteresis
+    // when the size held, but never a count that scrolls at a size chosen
+    // because it fits.
+    const d = at(scale);
+    let cols = chooseCols(sectionLines, d, scale === prev.scale ? prev.cols : 0);
+    if (wallHeightNeeded(sectionLines, cols, d) > Math.max(1, dials.height)) cols = fittingCols(sectionLines, d) || cols;
+    return { scale, cols };
 }
 
 // FITTING THE LAYOUT, AND WHY THIS IS NOT A PERCENTILE (rewritten

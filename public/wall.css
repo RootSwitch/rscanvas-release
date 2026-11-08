@@ -62,6 +62,11 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
 #wall-canvas.gwall {
     display: grid; gap: var(--gw-gap); padding: 12px;
     grid-auto-rows: min-content;
+    /* Each tile its own height (2026-10-31, IDEAS-2026-10-31-WALL item 3):
+       a row stretched every tile to its tallest, so a ping-only device
+       beside a six-reading server was drawn six readings tall with one
+       line in it. Top-aligned, the row keeps its order and its height. */
+    align-items: start;
     overflow-y: auto;
     align-content: start;
     /* The gutter is reserved whether or not the scrollbar is present, so a
@@ -78,9 +83,9 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
    did nothing on any sectioned board - the flat grid honoured the var and
    the sectioned one silently kept its own opinion. The height model always
    assumed the dial applied here; now the stylesheet agrees with it. */
-.gwall-sec { display: grid; gap: var(--gw-gap, 8px); margin-bottom: 14px; }
+.gwall-sec { display: grid; gap: var(--gw-gap, 8px); margin-bottom: 14px; align-items: start; }
 .gsection-head {
-    font-size: 14px; font-weight: 700; letter-spacing: .04em;
+    font-size: calc(14px * var(--gw-scale)); font-weight: 700; letter-spacing: .04em;
     color: var(--se-txt-dim); margin: 2px 2px 6px;
     border-bottom: 1px solid var(--se-border); padding-bottom: 3px;
 }
@@ -88,7 +93,9 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
     position: relative;
     display: flex; flex-direction: column; align-items: stretch;
     justify-content: flex-start;
-    padding: var(--gw-pad) calc(var(--gw-pad) + 2px);
+    /* The padding grows with the text (2026-10-31): at 250% a 6px pad
+       pressed the words against the border. wall-logic counts it so. */
+    padding: calc(var(--gw-pad) * var(--gw-scale)) calc((var(--gw-pad) + 2px) * var(--gw-scale));
     min-height: var(--gw-minh);
 }
 /* Text-first card, chosen on its looks by the person who looks at walls:
@@ -111,10 +118,10 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
 .gtile .glines {
     display: grid;
     grid-template-columns: repeat(var(--gw-fcols, 1), minmax(0, 1fr));
-    column-gap: 16px;
+    column-gap: calc(16px * var(--gw-scale));
 }
 .gtile .gfield {
-    display: flex; justify-content: space-between; gap: 8px;
+    display: flex; justify-content: space-between; gap: calc(8px * var(--gw-scale));
     font-size: calc(12.5px * var(--gw-scale)); line-height: 1.35; font-weight: 400;
     min-width: 0;
 }
@@ -122,13 +129,19 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
    number end up at opposite edges and the eye has to travel. Centred pairs
    them; split stays the default because it aligns numbers into a column,
    which is what makes a grid scannable. Both are right for different walls. */
+/* THE COMPACT BLOCK, the default since 2026-10-31 (item 2): a column of
+   names, a column of values beside it, the values right-aligned so their
+   digits line up, and the block centred in the tile with the icon. Wide
+   or narrow, a name and its value stay a short glance apart. */
 .gwall-center .gtile .glines {
-    grid-template-columns: repeat(var(--gw-fcols, 1), auto auto);
-    justify-content: center; column-gap: 10px;
+    /* The wall's own name and value widths (wall.js boardTextWidth), so
+       every tile's block is the same and nothing moves when a value does. */
+    grid-template-columns: repeat(var(--gw-fcols, 1), var(--gw-namecol, auto) var(--gw-valcol, auto));
+    justify-content: center; column-gap: calc(12px * var(--gw-scale));
 }
 .gwall-center .gtile .gfield { display: contents; }
-.gwall-center .gtile .gfname { text-align: right; }
-.gwall-center .gtile .gfval { text-align: left; }
+.gwall-center .gtile .gfname { text-align: left; }
+.gwall-center .gtile .gfval { text-align: right; }
 /* Slice 32: the icon sits BESIDE the readings (the operator's mockup), so the
    tile keeps one centred title line and gains a column rather than a row. */
 /* Slice 40: the icon centres on the TILE, not on the readings.
@@ -163,9 +176,9 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
        a margin rather than a grid `gap` because a gap applies between tracks
        whether or not they hold anything, which would indent tiles that have
        no icon at all. */
-    grid-column: 1; grid-row: 1 / -1; margin-right: 8px;
+    grid-column: 1; grid-row: 1 / -1; margin-right: calc(8px * var(--gw-scale));
     align-self: center;
-    width: var(--gw-icon, 40px); height: var(--gw-icon, 40px);
+    width: calc(var(--gw-icon, 40px) * var(--gw-scale)); height: calc(var(--gw-icon, 40px) * var(--gw-scale));
     color: var(--se-txt-dim);
     display: flex; align-items: center; justify-content: center;
 }
@@ -190,7 +203,45 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
 .gwall-center .gtile .glines { min-width: 0; }
 .gtile .gfname { color: var(--se-txt-dim); }
 .gtile .gfval { font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A value that is words (hardware, a port's or a disk's name, an address)
+   takes a line of its own under the readings, its name in the names'
+   column, and stops at 20 characters - wall-logic TEXT_CAP - with the rest
+   on hover. Sharing the value column, one processor name pushed every
+   reading's number a model name's width from its label. */
+.gtile .gfield.gtextline,
+.gwall-center .gtile .gfield.gtextline {
+    grid-column: 1 / -1; display: flex; justify-content: flex-start; min-width: 0;
+    gap: calc(12px * var(--gw-scale));
+}
+.gtile .gfield.gtextline .gfname { flex: none; width: var(--gw-namecol, auto); }
+.gtile .gfield.gtextline .gfval { text-align: left; min-width: 0; }
+.gtile .gfval.gtext { max-width: 20ch; }
 .gtile .count { display: block; text-align: center; font-size: calc(12px * var(--gw-scale)); font-weight: 600; }
+/* The alert line names what is wrong (item 5); its colour is its severity. */
+.gtile .count.sev-crit, .node .count.sev-crit { color: var(--se-down); }
+.gtile .count.sev-warn, .node .count.sev-warn { color: var(--se-warn); }
+/* A tile that is not up says so in one line (item 4), in its state's colour,
+   a size above a reading - spanning the reading columns. Its height is one
+   reading line's (15px at 1.15 against 12.5px at 1.35), so wall-logic
+   counts it as one. */
+.gtile .gstatus {
+    grid-column: 1 / -1; text-align: center; white-space: nowrap;
+    font-size: calc(15px * var(--gw-scale)); line-height: 1.15; font-weight: 700;
+}
+.node.down .gstatus { color: var(--se-down); }
+.node.off .gstatus, .node.unknown .gstatus { color: var(--se-txt-dim); }
+/* A reading whose alert is open (item 7). */
+.gtile .gfval.hot-crit { color: var(--se-down); font-weight: 700; }
+.gtile .gfval.hot-warn { color: var(--se-warn); font-weight: 600; }
+/* The bar under a percentage (item 7), when the screen asked for it: drawn
+   as the value cell's own background - two pixels at its foot, as long as
+   the share - so it costs no height, and a minimum width so a short number
+   still has a bar worth reading. */
+.gbars .gtile .gfval.gbar {
+    min-width: 3.4em;
+    background: linear-gradient(currentColor, currentColor) no-repeat left bottom / var(--bar, 0%) 2px,
+                linear-gradient(var(--se-border), var(--se-border)) no-repeat left bottom / 100% 2px;
+}
 
 /* --- the control panel (slice 31) ------------------------------------------
    Reachable because this page has a CURSOR, unlike PingCanvas's kiosk - and
@@ -223,8 +274,20 @@ html, body { height: 100%; margin: 0; overflow: hidden; }
     background: var(--se-panel-2); color: var(--se-txt);
     border: 1px solid var(--se-border); border-radius: 4px; padding: 3px 5px;
 }
-#wall-panel .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 0 10px; }
+#wall-panel .fields { display: grid; grid-template-columns: 1fr; gap: 0 10px; }
 #wall-panel .note { color: var(--se-txt-dim); font-size: 11.5px; margin-top: 4px; }
+/* The values, grouped and named (2026-10-31): a small group label over each
+   set, and the tile's own short word after each name, dimmed. */
+#wall-panel .fgroup {
+    font-size: 10.5px; text-transform: uppercase; letter-spacing: .05em;
+    color: var(--se-txt-dim); margin: 6px 0 1px;
+}
+#wall-panel .fields .flabel { color: var(--se-txt-dim); font-size: 11px; margin-left: auto; }
+/* The (i) beside a note: the rest of it, opened in place. */
+#wall-panel .note .more {
+    width: 15px; height: 15px; padding: 0; border-radius: 50%;
+    font: italic 700 10px/13px serif; vertical-align: 1px;
+}
 #wall-panel .row2 { display: flex; gap: 8px; margin-top: 10px; }
 #wall-panel button {
     flex: 1; background: var(--se-panel-2); color: var(--se-txt);

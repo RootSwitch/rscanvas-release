@@ -397,7 +397,7 @@ export function walk(
  * retry, so every poll "worked" while carrying a constant ~5s of invisible
  * penalty, and the operator read their switches as slow devices.
  *
- * Measured on a CRS309 (2026-08-28): 14 concurrent walks = 5.2s with 4-5 of
+ * Measured on a switch (2026-08-28): 14 concurrent walks = 5.2s with 4-5 of
  * them timing out and retrying; the same 14 at concurrency 8 = 413ms, at 4 =
  * 650ms, zero drops at either. The default of 6 leaves margin below the
  * observed cliff without meaningfully slowing agents that could take the

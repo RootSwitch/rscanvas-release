@@ -153,6 +153,11 @@ it on the screen's browser; whoever has the link sees that board, so treat it
 like a password, and revoke it from the same place if it leaks. **View**
 opens the board in your own session.
 
+The wall sizes itself to the screen: as large as the board allows without
+scrolling. **settings** at its top right chooses what a tile shows and how,
+for that screen alone - the choices live in the screen's address, so copy
+it into the kiosk's configuration to keep them.
+
 ## 11. People
 
 **System, Users.** Three roles:
