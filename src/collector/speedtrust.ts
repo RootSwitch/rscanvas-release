@@ -23,6 +23,17 @@
 //      speed itself changes (a re-negotiated link gets a fresh trial) or an
 //      override is set.
 //
+// THE POLL THAT SEES THE CLAIM CHANGE CONVICTS NOTHING (2026-11-22). Its rate
+// ran partly under the old claim and partly under the new, so it is evidence
+// against neither - and until that day the poll judged it against the OLD
+// speed, the row's, and wrote the mark after the row had taken the new one.
+// A link back at 10G from 1G, carrying 2G for most of that interval, was
+// "measured 1551 Mbps exceeds advertised 1000 Mbps" and left with its
+// utilization suspended at 10G, for good: the conviction of a claim the
+// device had already withdrawn. Found on the lab by the port-change drill
+// (PATH-TO-BETA2.md item 4, line 14). The fresh trial starts with the next
+// poll, whose whole interval ran under the new claim.
+//
 // Only a 64-bit counter may convict. A 32-bit rate can itself be wrap
 // garbage, and a false conviction would let that garbage into the graphs from
 // then on. RSCanvas polls ifHCInOctets/ifHCOutOctets exclusively, so that
@@ -39,6 +50,10 @@ export interface SpeedTrustInput {
     overrideBps: number | null;
     /** Already convicted before this poll. */
     untrusted: boolean;
+    /** The advertised speed is not the one the last poll left on the row:
+     *  nothing is convicted on this poll, and a standing conviction - of the
+     *  old claim - is not carried to the new one. */
+    changedNow?: boolean;
     /** This poll's in and out bps, null when no rate is computable. */
     inBps: number | null;
     outBps: number | null;
@@ -58,9 +73,10 @@ export function speedTrust(i: SpeedTrustInput): SpeedTrustVerdict {
     const advertised = i.advertisedBps !== null && i.advertisedBps > 0 ? i.advertisedBps : 0;
     const worst = Math.max(i.inBps ?? 0, i.outBps ?? 0);
 
-    let untrusted = i.untrusted;
+    const changed = i.changedNow === true;
+    let untrusted = changed ? false : i.untrusted;
     let convictNow = false;
-    if (override === 0 && advertised > 0 && !untrusted && worst > advertised * SPEED_TRUST_MARGIN) {
+    if (!changed && override === 0 && advertised > 0 && !untrusted && worst > advertised * SPEED_TRUST_MARGIN) {
         untrusted = true;
         convictNow = true;
     }

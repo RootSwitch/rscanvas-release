@@ -9,6 +9,7 @@ import { cell, pill, badge, dotCell, rowEl } from './dom.js';
 import { parseHosts, parseDeviceFilter, deviceMatches } from './parse.js';
 import * as Charts from './charts.js';
 import { alertsByCode, kindCounts, siteRows, serviceRows } from './service-health.js';
+import { clearWords, ruleTarget } from './alert-page.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -80,10 +81,40 @@ document.addEventListener('click', (ev) => {
 document.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') closeExplainers(); });
 enhanceExplainers();
 
+/**
+ * One request, and ALWAYS an answer (2026-11-28; raised by a review on
+ * 2026-09-01 and again by an outside one). fetch throws when the server
+ * cannot be reached, and res.json() throws when what came back is not JSON -
+ * a proxy's error page, a server restarting mid-reply. Nothing here caught
+ * either, and nearly no caller does: at the first request of a page load
+ * that left both the sign-in form and the app hidden, a blank page until
+ * someone reloaded; at a sign-in it left the button with nothing said; in
+ * the refresh it stopped the clock without a word. A failure now comes back
+ * as what every caller already reads: ok false, a status (0 when there was
+ * no answer at all) and a detail to show.
+ *
+ * A 401 or 403 keeps the server's reason where it gave one. It was thrown
+ * away, so a role's refusal read as a bare "refused (403)".
+ *
+ * No timeout of its own: a search may honestly take its lane's whole
+ * allowance, and the refresh has its own watch for a request that hangs.
+ */
 async function api(path, opts) {
-    const res = await fetch(path, { credentials: 'same-origin', ...opts });
-    if (res.status === 401 || res.status === 403) return { ok: false, status: res.status };
-    return { status: res.status, ...(await res.json()) };
+    let res;
+    try {
+        res = await fetch(path, { credentials: 'same-origin', ...opts });
+    } catch {
+        return { ok: false, status: 0, detail: 'cannot reach the server' };
+    }
+    let body = null;
+    try { body = await res.json(); } catch { /* not JSON, or nothing: said below */ }
+    if (res.status === 401 || res.status === 403) {
+        return { ok: false, status: res.status, ...(typeof body?.detail === 'string' ? { detail: body.detail } : {}) };
+    }
+    if (body === null || typeof body !== 'object') {
+        return { ok: false, status: res.status, detail: `the server answered ${res.status} with something that is not its own reply` };
+    }
+    return { status: res.status, ...body };
 }
 
 /**
@@ -370,9 +401,51 @@ function factLine(label, value) {
     return d;
 }
 
-function renderAlertDetail(a, history) {
+// --- the same time, night after night (src/alerts/window-offer.ts) -------------
+//
+// An alert that raises near one time on three of the last seven nights is
+// told so on its page; on five, a repeating maintenance window on its device
+// is put in front of whoever may make one, filled in. The sentences are the
+// server's. Nothing here makes a window: the form is the device page's own
+// request, and a person presses the button.
+
+/** An alert's page is asked for in this browser's zone: the pattern is
+ *  judged in it, and a window made from here is kept in it. */
+function alertUrl(id) {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+    return `/api/alert?id=${encodeURIComponent(id)}&tz=${encodeURIComponent(tz)}`;
+}
+
+/** The offer the form was last filled from: a refresh leaves a form somebody
+ *  is correcting alone, and a new offer fills it again. */
+let windowOfferFor = null;
+
+function renderAlertPattern(a, p) {
+    const box = $('alert-pattern');
+    const form = $('alert-window-form');
+    box.replaceChildren();
+    box.classList.toggle('hidden', !p);
+    const offered = !!p && p.state === 'offered' && !!p.offer && !!a.host && can('alert.suppress');
+    form.classList.toggle('hidden', !offered);
+    if (!p) { windowOfferFor = null; return; }
+    box.appendChild(factLine('same time', p.sentence));
+    box.appendChild(factLine('a window', p.note));
+    if (!offered) return;
+    const mark = `${a.alert_key}|${p.offer.summary}`;
+    if (windowOfferFor === mark) return;
+    windowOfferFor = mark;
+    $('alert-window-device').textContent = a.host;
+    $('alert-window-days').value = p.offer.days.join(',');
+    $('alert-window-at').value = p.offer.at;
+    $('alert-window-min').value = String(p.offer.minutes);
+    $('alert-window-note').value = `raised near ${p.at} on ${p.nights} of the last ${p.of} nights - offered on the alert's page`;
+    $('alert-window-msg').textContent = '';
+}
+
+function renderAlertDetail(a, history, pattern = null) {
     $('alert-title').textContent = a.label;
     $('alert-sub').textContent = `${a.severity} - ${a.state}`;
+    renderAlertPattern(a, pattern);
 
     const facts = $('alert-facts');
     facts.replaceChildren();
@@ -455,6 +528,15 @@ function renderAlertDetail(a, history) {
         // if-down is a yes/no rule with no threshold to have set.
         facts.appendChild(factLine(a.kind === 'if-down' ? 'rule set by' : 'threshold set by', txt));
     }
+    // WHERE IT CLEARS (2026-11-24, the operator's own page): a disk at 89.5%
+    // against 90% sat open for hours under "0 consecutive normal of 2 needed
+    // to clear" - held inside the band under its level, which is the machine
+    // working, and which nothing here said. The server sends the line and
+    // whether the reading is held (alerts/hysteresis.ts clearLine, the
+    // machine's own two tests); it is said where it is not simply the level
+    // already on the page.
+    const clearSays = clearWords(a, fmtValue);
+    if (clearSays !== null) facts.appendChild(factLine('clears', clearSays));
     // MUTE FROM HERE (operator, 2026-09-23: the Alerts page was where they
     // looked for it, and found only the event rules, which are about syslog).
     // Offered on alerts that carry a per-entity rule the scan evaluates:
@@ -472,6 +554,21 @@ function renderAlertDetail(a, history) {
             mb.textContent = `Mute ${a.kind === 'if-down' ? 'link-down' : a.kind} alerts on ${on}`;
             mb.title = 'Suspend this one rule for this one interface or sensor. Polling and history continue, '
                 + 'this alert clears as source-removed within a few scans, and the device page shows the mute and undoes it.';
+        }
+    }
+    // FROM HERE TO ITS RULE (2026-11-24): the form its level is set on, on
+    // the device's page, with the advisor's answer under it. For a role that
+    // can write rules - the forms are built for no other - on a kind that has
+    // one, on a device the roster still has; on a cleared alert too, because
+    // "was this level right?" is asked afterwards.
+    {
+        const rb = $('alert-rule');
+        const target = can('alertrule.write') ? ruleTarget(a) : null;
+        const known = target !== null && lastDevices.some((d) => d.name === target.device);
+        rb.classList.toggle('hidden', !known);
+        if (known) {
+            rb.textContent = `Open ${target.what}`;
+            rb.title = 'The device\'s page, with this rule\'s form open: its level, and what that level would have done over its own history';
         }
     }
     // (The stale-band warning lived here until 2026-09-30: a loosened rule
@@ -682,19 +779,23 @@ async function showAlert(id) {
     $('alert-facts').replaceChildren();
     $('alert-history').querySelector('tbody').replaceChildren();
     $('alert-mute').classList.add('hidden');
+    $('alert-rule').classList.add('hidden');
     $('alert-mute-msg').textContent = '';
     $('alert-ack-form').classList.add('hidden');
     $('alert-ack-msg').textContent = '';
     $('alert-ack-note').value = '';
     ackNoteFor = null;
-    const r = await api(`/api/alert?id=${encodeURIComponent(id)}`);
+    // Another alert's offer, and whatever was said about the last one, are not this one's.
+    windowOfferFor = null;
+    $('alert-window-msg').textContent = '';
+    const r = await api(alertUrl(id));
     if (r.status === 401) { showLogin(); return; }
     if (!r.ok) {
         $('alert-title').textContent = 'could not load';
         $('alert-sub').textContent = r.detail || `(${r.status})`;
         return;
     }
-    renderAlertDetail(r.alert, r.history || []);
+    renderAlertDetail(r.alert, r.history || [], r.pattern ?? null);
 }
 
 function showAlertList() {
@@ -731,14 +832,24 @@ async function sendAck(path) {
     if (r.status === 401) { showLogin(); return; }
     $('alert-ack-msg').textContent = r.detail || (r.ok ? 'saved' : `refused (${r.status})`);
     const id = currentAlert;
-    const d = await api(`/api/alert?id=${encodeURIComponent(id)}`);
-    if (d.ok && currentAlert === id) { ackNoteFor = null; renderAlertDetail(d.alert, d.history || []); }
+    const d = await api(alertUrl(id));
+    if (d.ok && currentAlert === id) { ackNoteFor = null; renderAlertDetail(d.alert, d.history || [], d.pattern ?? null); }
     // The list carries the ack marker; refresh it rather than patch a row.
     const all = await api('/api/alerts');
     if (all.ok) renderAlerts(all);
 }
 $('alert-ack-form').addEventListener('submit', (ev) => { ev.preventDefault(); sendAck('/api/alerts/ack'); });
 $('alert-unack').addEventListener('click', () => sendAck('/api/alerts/unack'));
+$('alert-rule').addEventListener('click', () => {
+    const t = can('alertrule.write') ? ruleTarget(detailAlert) : null;
+    if (t === null) return;
+    // Named here, opened by the device's page once its entities are on it
+    // (openPendingRule).
+    pendingRule = { ...t, at: Date.now() };
+    showSection('devices');
+    showDevice(t.device);
+});
+
 $('alert-mute').addEventListener('click', async () => {
     const a = detailAlert;
     if (!a || !a.code) return;
@@ -751,8 +862,32 @@ $('alert-mute').addEventListener('click', async () => {
         : (r.detail || `refused (${r.status})`);
     if (!r.ok) return;
     const id = currentAlert;
-    const d = await api(`/api/alert?id=${encodeURIComponent(id)}`);
-    if (d.ok && currentAlert === id) renderAlertDetail(d.alert, d.history || []);
+    const d = await api(alertUrl(id));
+    if (d.ok && currentAlert === id) renderAlertDetail(d.alert, d.history || [], d.pattern ?? null);
+});
+// THE WINDOW OFFERED, ADDED: the device page's own request for a repeating
+// window, with the alert's device as its target. It holds everything of that
+// device for those minutes, which the sentence above the form has said.
+$('alert-window-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const a = detailAlert;
+    if (!a || !a.host) return;
+    const minutes = Number($('alert-window-min').value);
+    const note = $('alert-window-note').value.trim();
+    const repeat = repeatPayload('alert-window-days', 'alert-window-at', minutes);
+    const r = await api('/api/maintenance', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ scope: 'device', target: a.host, minutes, repeat, note: note === '' ? undefined : note }),
+    });
+    if (r.status === 401) { showLogin(); return; }
+    $('alert-window-msg').textContent = !r.ok ? (r.detail || `refused (${r.status})`)
+        : `repeating window added on ${a.host}: ${r.summary} (${r.tz}) - alerts raise but do not page while it is open. `
+            + 'It is on the device\'s page and under System, where it can be removed.';
+    if (!r.ok) return;
+    const id = currentAlert;
+    const d = await api(alertUrl(id));
+    if (d.ok && currentAlert === id) renderAlertDetail(d.alert, d.history || [], d.pattern ?? null);
+    refresh();
 });
 $('alert-filter').addEventListener('input', () => renderAlerts(null));
 $('alert-scope').addEventListener('change', () => renderAlerts(null));
@@ -813,6 +948,17 @@ async function loadEventRules() {
             enCell.appendChild(document.createTextNode(' '));
             enCell.appendChild(badge('DISARMED', 'badge fail'));
             enCell.title = 'the ingest worker stopped running this pattern - it took too long on a single message; editing the pattern is what rearms it';
+        }
+        // The guard's own verdict on the stored pattern, as the server reads
+        // it now: not armed at all, or armed and a shape it would refuse new.
+        if (rule.refused) {
+            enCell.appendChild(document.createTextNode(' '));
+            enCell.appendChild(badge('NOT ARMED', 'badge fail'));
+            enCell.title = `this pattern is refused and is not running: ${oneLine(rule.refused, 700)}`;
+        } else if (rule.risk) {
+            enCell.appendChild(document.createTextNode(' '));
+            enCell.appendChild(badge('SLOW ON A CRAFTED LINE', 'badge owed'));
+            enCell.title = `armed, and it would be refused if written today: ${oneLine(rule.risk, 700)}`;
         }
         const tr = rowEl([
             cell(rule.name),
@@ -1040,17 +1186,26 @@ function ipKey(s) {
 
 // WHAT A DEVICE IS (slice 66), one answer for the Devices columns and the
 // device page. The OS: the summary in words the poll keeps (os_summary), else
-// the agent's own first line. Hardware: the device model a vendor tree or
-// ENTITY-MIB named (hw_model), else the processor (cpu_model).
+// the agent's own first line. Hardware: the model an operator typed
+// (model_typed, slice 78), else the device model a vendor tree or ENTITY-MIB
+// named (hw_model), else the processor (cpu_model). The serial likewise: the
+// typed one, else the agent's.
 function deviceOs(d) {
     if (d?.os_summary) return d.os_summary;
     const line = String(d?.sys_descr ?? '').split(/\r?\n/)[0].replace(/\s+/g, ' ').trim();
     return line === '' ? null : line;
 }
 function deviceHardware(d) {
-    return d?.hw_model || d?.cpu_model || null;
+    return d?.model_typed || d?.hw_model || d?.cpu_model || null;
 }
-const CHANGE_WORDS = { os: 'OS', hardware: 'hardware', firmware: 'boot firmware' };
+function deviceSerial(d) {
+    return d?.serial_typed || d?.serial || null;
+}
+/** The tooltip of a typed value: that it is typed, and the agent's own where that says something else. */
+function typedTip(typed, agent) {
+    return agent && agent !== typed ? `typed by hand - the agent says ${agent}` : 'typed by hand - the agent gives none';
+}
+const CHANGE_WORDS = { os: 'OS', hardware: 'hardware', firmware: 'boot firmware', serial: 'serial number' };
 
 const DEVICE_SORTS = {
     name: (a, b) => String(a.name).localeCompare(String(b.name)),
@@ -1621,7 +1776,7 @@ const ROSTER_COLS = [
           return c;
       } },
     { key: 'cpu_model', label: 'hardware', sort: 'cpu_model', on: false,
-      title: 'The device model the vendor\u2019s own tree or ENTITY-MIB names, else the processor model from HOST-RESOURCES; read daily and after a restart',
+      title: 'The model typed on the device\u2019s page, else the one the vendor\u2019s own tree or ENTITY-MIB names, else the processor model from HOST-RESOURCES; read daily and after a restart',
       cell: (d) => clipCell(deviceHardware(d) ?? '', 'muted') },
     // Slice 21: the three values nothing collected until now.
     { key: 'uptime_s', label: 'uptime', th: 'num', sort: 'uptime_s', on: false,
@@ -2064,10 +2219,17 @@ function chartSpec(e) {
     switch (e.kind) {
         case 'cpu': return { unit: 'pct', yMax: 100, series: [{ label: 'CPU', cls: 'a', area: true, i: 0 }] };
         case 'mem':
-        case 'fs': return {
-            unit: 'bytes',
-            series: [{ label: 'used', cls: 'a', area: true, i: 0 }, { label: 'total', cls: 'b', i: 1 }],
-        };
+        case 'fs':
+            // A percentage with no sizes behind it (an ISS switch's memory
+            // and flash - extra.style 'pct'): one line in percent, not bytes
+            // against a "total" of a hundred.
+            if (e.extra && e.extra.style === 'pct') {
+                return { unit: 'pct', yMax: 100, series: [{ label: 'used', cls: 'a', area: true, i: 0 }] };
+            }
+            return {
+                unit: 'bytes',
+                series: [{ label: 'used', cls: 'a', area: true, i: 0 }, { label: 'total', cls: 'b', i: 1 }],
+            };
         case 'temp': return { unit: 'degc', series: [{ label: name, cls: 'a', area: true, i: 0 }] };
         case 'fan': return { unit: 'rpm', series: [{ label: name, cls: 'a', i: 0 }] };
         case 'battery':
@@ -2362,7 +2524,10 @@ function sensorPresentation(e) {
             const pct = !none && e.lv_v1 ? Math.round(100 * v0 / e.lv_v1) : null;
             return {
                 value: pct === null ? '-' : `${pct}%`,
-                sub: none ? '' : `${fmtBytes(v0)} of ${fmtBytes(e.lv_v1)}`,
+                // A device that gives a percentage and no sizes (x.style
+                // 'pct') has no "48 B of 100 B" to show.
+                sub: none ? '' : x.style === 'pct' ? 'the device gives no sizes'
+                    : `${fmtBytes(v0)} of ${fmtBytes(e.lv_v1)}`,
                 pct,
             };
         }
@@ -2461,6 +2626,8 @@ function renderSensorCards(all) {
             card.title = 'not watched - click for what was recorded while it was';
         }
         card.addEventListener('click', () => openChart(s));
+        // By its code, for an alert's page to find its card (openPendingRule).
+        if (s.code) card.dataset.code = s.code;
         // THE NAME TRUNCATES, THE CONTROLS DO NOT (operator, 2026-09-23: a
         // long ZFS dataset name on a TrueNAS box pushed "untrack" out of the
         // card). The buttons used to live INSIDE the ellipsis box with the
@@ -2494,6 +2661,22 @@ function renderSensorCards(all) {
             const sub = document.createElement('div');
             sub.className = 'card-sub';
             sub.textContent = p.sub;
+            card.appendChild(sub);
+        }
+        // HOW LONG IT HAS GONE WITHOUT A READING (slice 76). A blank value
+        // said nothing about whether it was this poll or since Tuesday; the
+        // count is of polls the device answered, so a device that was
+        // switched off overnight does not read as ten hours without one.
+        if (s.tracked && s.noReading && s.noReading.polls > 0) {
+            const nr = s.noReading;
+            const sub = document.createElement('div');
+            sub.className = 'card-sub';
+            sub.textContent = nr.blankMin >= 1 ? `no reading for ${fmtBlankMin(nr.blankMin)}`
+                : `no reading on the last ${nr.polls === 1 ? 'poll' : `${nr.polls} polls`}`;
+            sub.title = `The device answered its last ${nr.polls === 1 ? 'poll' : `${nr.polls} polls`} and this sensor gave no reading on `
+                + `${nr.polls === 1 ? 'it' : 'any of them'}, so nothing about it can be judged. `
+                + (nr.on ? `A warning is raised at ${fmtBlankMin(nr.holdMin)}.` : 'Its no-reading alert is off.')
+                + ' Rediscover re-pins a sensor the agent renumbered and stops watching one it no longer serves.';
             card.appendChild(sub);
         }
         if (p.pct !== null && p.pct !== undefined && Number.isFinite(Number(p.pct))) {
@@ -2560,6 +2743,17 @@ function renderSensorCards(all) {
             details.appendChild(fanStopLine(s));
             if (s.stopped.why === 'this sensor' || s.stopped.why === 'this device') {
                 own.push(`stopped-fan alert ${s.stopped.on ? 'on' : 'off'} (${s.stopped.why})`);
+            }
+        }
+        // The no-reading alert's line (slice 76) is on every watched
+        // sensor's settings behind its cog. A role with no cog has its
+        // lines open on the card, and one on every card would be the
+        // clutter the cog was added to fold away - so there it shows only
+        // where something differs from the default.
+        if (s.tracked && s.noReading && (gear !== null || !s.noReading.on || s.noReading.why !== 'default')) {
+            details.appendChild(noReadingLine(s));
+            if (s.noReading.why === 'this sensor' || s.noReading.why === 'this device') {
+                own.push(`no-reading alert ${s.noReading.on ? 'on' : 'off'} (${s.noReading.why})`);
             }
         }
         if (details.childElementCount > 0) {
@@ -2709,6 +2903,60 @@ async function setFanStop(s, want) {
         })
         : await saveThreshold({ kind: 'fan-stopped', host: null, code: s.code, warn: null, crit: null,
             enabled: want, note: want ? 'stopped-fan alert: included' : 'stopped-fan alert: excluded' });
+    if (r.status === 401) { showLogin(); return; }
+    if (!r.ok) { window.alert(r.detail || `refused (${r.status})`); return; }
+    await showDevice(currentDevice);
+}
+
+// --- the no-reading alert on a sensor's card (slice 76) ------------------------------
+//
+// Whether this sensor is watched for giving no reading while its device
+// answers, and what said so. The button writes the sensor's own 'no-reading'
+// row - or drops it when the sensor would say the same without it, so the
+// Thresholds list holds only decisions.
+
+/** Minutes without a reading, as words: "45 min", "3 h", "2 d 4 h". */
+function fmtBlankMin(min) {
+    const m = Math.max(0, Math.round(min));
+    if (m < 120) return `${m} min`;
+    const h = Math.floor(m / 60);
+    if (h < 48) return `${h} h`;
+    return `${Math.floor(h / 24)} d ${h % 24} h`;
+}
+
+function noReadingLine(s) {
+    const f = s.noReading;
+    const el = document.createElement('div');
+    el.className = 'muted small change-line';
+    const text = f.on
+        ? (f.why === 'default' ? `no-reading alert: on - raises after ${fmtBlankMin(f.holdMin)} without a reading`
+            : `no-reading alert: on for ${f.why === 'every device' ? 'every device' : f.why}`)
+        : `no-reading alert: off for ${f.why === 'default' ? 'every device' : f.why}`;
+    el.textContent = `${text} `;
+    el.title = `Raises a warning when this sensor has given no reading for ${fmtBlankMin(f.holdMin)} of its device answering, `
+        + 'and clears when it reads again. Until then its other alerts cannot be judged.';
+    if (can('alertrule.write') && s.code) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = 'small';
+        b.textContent = f.on ? 'exclude' : 'include';
+        b.title = f.on ? 'Do not alert when this sensor gives no reading - for one that is absent for long stretches by design'
+            : 'Alert when this sensor gives no reading';
+        b.addEventListener('click', (ev) => { ev.stopPropagation(); setNoReading(s, !f.on); });
+        el.appendChild(b);
+    }
+    return el;
+}
+
+async function setNoReading(s, want) {
+    const f = s.noReading;
+    closeCardForms();
+    const r = want === f.withoutRow && f.rowId
+        ? await api('/api/thresholds/delete', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: f.rowId }),
+        })
+        : await saveThreshold({ kind: 'no-reading', host: null, code: s.code, warn: null, crit: null,
+            enabled: want, note: want ? 'no-reading alert: included' : 'no-reading alert: excluded' });
     if (r.status === 401) { showLogin(); return; }
     if (!r.ok) { window.alert(r.detail || `refused (${r.status})`); return; }
     await showDevice(currentDevice);
@@ -2940,10 +3188,233 @@ function svcDetail(e) {
     }
     if (e.outside === true) lines.push('an outside service - counts toward the outside services alert');
     if (e.checkRules) {
-        const muted = Object.entries(e.checkRules).filter(([, r]) => r.muted).map(([k]) => SVC_RULE_LABEL.get(k) || k);
+        const mine = svcRuleKinds(e);
+        const muted = Object.entries(e.checkRules).filter(([k, r]) => mine.includes(k) && r.muted).map(([k]) => SVC_RULE_LABEL.get(k) || k);
         if (muted.length > 0) lines.push(`alerts MUTED: ${muted.join(', ')}`);
+        // A level that is this check's own, or its device's, is said; the
+        // defaults are WHAT-IT-WATCHES', and the alerts form's.
+        for (const k of mine) {
+            const r = e.checkRules[k];
+            if (r && !r.muted && (r.source === 'override' || r.source === 'host override') && !SVC_YES_NO.has(k)) lines.push(svcRuleNow(e, k));
+        }
     }
     return lines;
+}
+
+// --- a check's alerts (2026-11-22) ----------------------------------------------
+//
+// The engine has resolved a check's rules through the three override tiers
+// since slice 58, and until now the page could only mute one from an open
+// alert: a level had to be sent to the API by hand, and the bandwidth rate,
+// which ships with none, had nowhere to be given one. This is that form -
+// the interface row's gear, for a check - with the threshold advisor under
+// its levels, replaying them over the check's own runs.
+
+/** The yes/no rules a check carries: on or off, no level. */
+const SVC_YES_NO = new Set(['svc-down', 'svc-content', 'path-down']);
+
+/** What each levelled rule is judged in: its unit, and a sentence for the form. */
+const SVC_RULE_UNIT = { 'svc-ms': ' ms', 'svc-cert': ' days', 'path-loss': '%', 'path-jitter': ' ms', 'path-mos': '', 'path-tput': ' Mb/s' };
+const SVC_RULE_HINT = {
+    'svc-down': 'Not serving - no answer, refused, a certificate or status problem - on two failed runs in a row. On or off.',
+    'svc-content': 'Answering, with the wrong content. On or off.',
+    'path-down': 'The responder not answering. On or off.',
+    'svc-ms': 'Milliseconds for the whole answer. It alerts on two slow runs in a row.',
+    'svc-cert': 'Days left on the certificate. Low is bad: warn is the larger number.',
+    'path-loss': 'Percent of a call lost, the worse of its two directions.',
+    'path-jitter': 'Milliseconds of jitter, the worse of a call\'s two directions.',
+    'path-mos': 'The call\'s MOS, 1 to 4.4. Low is bad: warn is the larger number.',
+    'path-tput': 'Mb/s, the slower of the two directions. Low is bad: warn is the larger number. No level, no alert.',
+};
+
+/** The rules one check carries, as the engine judges it: content only with
+ *  an assertion, a certificate only over https. */
+function svcRuleKinds(e) {
+    if (e.kind === 'path-tput') return ['path-down', 'path-tput'];
+    if (e.kind === 'path-voice') return ['path-down', 'path-loss', 'path-jitter', 'path-mos'];
+    const x = e.extra || {};
+    const kinds = ['svc-down'];
+    if (x.assertion) kinds.push('svc-content');
+    kinds.push('svc-ms');
+    if (e.kind === 'svc-http' && String(x.url || '').startsWith('https:')) kinds.push('svc-cert');
+    return kinds;
+}
+
+/** Which tier a check's rule comes from, in words. */
+function svcScopeWords(source, device) {
+    return source === 'override' ? 'set on this check'
+        : source === 'host override' ? `set for every check on ${oneLine(device)}`
+            : source === 'kind override' ? 'set for every check' : 'the default';
+}
+
+/** "response time: warn 2,000 / crit 5,000 ms - the default" - what governs
+ *  one rule of a check now; '' when the page was not told. */
+function svcRuleNow(e, k) {
+    const r = e.checkRules?.[k];
+    if (!r) return '';
+    const label = SVC_RULE_LABEL.get(k) || k;
+    const from = svcScopeWords(r.source, currentDevice);
+    if (r.muted) return `${label}: MUTED (${from})`;
+    if (SVC_YES_NO.has(k)) return `${label}: on (${from})`;
+    if (r.warn === null && r.crit === null) return `${label}: no level, so no alert`;
+    const n = (v) => Number(v).toLocaleString();
+    const levels = [r.warn !== null ? `warn ${n(r.warn)}` : '', r.crit !== null ? `crit ${n(r.crit)}` : ''].filter((s) => s !== '').join(' / ');
+    return `${label}: ${levels}${SVC_RULE_UNIT[k] ?? ''} - ${from}`;
+}
+
+/** The check the alerts form is open on, its device, and the form's own way
+ *  of saying again what governs once a refresh has brought the rules. */
+let svcRulesFor = null;
+let svcRulesDevice = null;
+let svcRulesNow = null;
+
+function svcRulesHide() {
+    const box = $('svc-rules');
+    box.classList.add('hidden');
+    box.replaceChildren();
+    svcRulesFor = null; svcRulesDevice = null; svcRulesNow = null;
+}
+
+function svcRulesShow(check) {
+    svcRulesHide();
+    svcRulesFor = check; svcRulesDevice = currentDevice;
+    const device = currentDevice;
+    const kinds = svcRuleKinds(check);
+    const box = $('svc-rules');
+    const head = document.createElement('div');
+    head.className = 'small';
+    head.textContent = `Alerts for ${check.name}`;
+    const f = document.createElement('form');
+    f.className = 'th-form row';
+    const pick = (options) => {
+        const s = document.createElement('select');
+        for (const [v, l] of options) { const o = document.createElement('option'); o.value = v; o.textContent = l; s.appendChild(o); }
+        return s;
+    };
+    const which = pick([['all', 'all alerts'], ...kinds.map((k) => [k, SVC_RULE_LABEL.get(k) || k])]);
+    which.setAttribute('aria-label', 'which alert');
+    // It opens on the first rule with a level: that is what the form is for.
+    which.value = kinds.find((k) => !SVC_YES_NO.has(k)) ?? 'all';
+    const scope = pick([['code', 'this check'], ['host-kind', `every check on ${device}`], ['kind', 'every check everywhere']]);
+    scope.setAttribute('aria-label', 'where it applies');
+    const warn = document.createElement('input'); warn.type = 'number'; warn.step = 'any'; warn.placeholder = 'warn'; warn.size = 6;
+    const crit = document.createElement('input'); crit.type = 'number'; crit.step = 'any'; crit.placeholder = 'crit'; crit.size = 6;
+    const note = document.createElement('input'); note.type = 'text'; note.placeholder = 'why (optional)'; note.size = 18;
+    const button = (text, title, cls) => {
+        const b = document.createElement('button'); b.type = 'button'; b.textContent = text; b.title = title;
+        if (cls) b.className = cls;
+        return b;
+    };
+    const save = button('Set', 'Set these levels at the chosen scope', 'btn-primary'); save.type = 'submit';
+    const mute = button('Mute', 'Suspend the chosen alert(s) at the chosen scope. The check keeps running; an open alert clears as source-removed.');
+    const turnOn = button('Turn on', 'Raise the chosen alert at the chosen scope, even where a wider scope mutes it');
+    const back = button('Back to the default', 'Remove what is set at the chosen scope. The next tier, or the default, applies on the next scan.');
+    const close = button('Close', 'Put this form away');
+    const hint = document.createElement('span'); hint.className = 'muted small';
+    const now = document.createElement('div'); now.className = 'svc-now muted small';
+    const msg = document.createElement('span'); msg.className = 'muted small';
+    const advice = document.createElement('div'); advice.className = 'th-advice muted';
+    // The override rows, for Back to the default: read when the form opens
+    // and after each change.
+    let rows = [];
+    const chosen = () => (which.value === 'all' ? kinds : [which.value]);
+    const rowAt = (k) => rows.find((o) => o.kind === k && (
+        scope.value === 'code' ? o.code === check.code
+            : scope.value === 'host-kind' ? (o.code === null && o.host === device) : (o.code === null && o.host === null)));
+    const sayNow = () => {
+        const e = svcRulesFor;
+        if (e === null) return;
+        now.textContent = `Now - ${chosen().map((k) => svcRuleNow(e, k)).filter((s) => s !== '').join('; ')}`;
+        back.classList.toggle('hidden', !chosen().some((k) => rowAt(k) !== undefined));
+    };
+    svcRulesNow = sayNow;
+    const ask = adviceFor(advice, () => (which.value in SVC_RULE_UNIT && svcRulesFor !== null ? {
+        code: check.code, kind: which.value, warn: levelTyped(warn), crit: levelTyped(crit),
+        wide: scope.value === 'code' ? '' : 'this check',
+    } : null));
+    const sync = () => {
+        const k = which.value;
+        const yesNo = SVC_YES_NO.has(k);
+        const leveled = k !== 'all' && !yesNo;
+        for (const el of [warn, crit, save]) el.classList.toggle('hidden', !leveled);
+        turnOn.classList.toggle('hidden', !yesNo);
+        warn.value = ''; crit.value = '';
+        // The boxes open on what applies to this check now.
+        const cur = leveled ? svcRulesFor?.checkRules?.[k] : null;
+        if (cur && !cur.muted) {
+            if (cur.warn !== null && cur.warn !== undefined) warn.value = String(cur.warn);
+            if (cur.crit !== null && cur.crit !== undefined) crit.value = String(cur.crit);
+        }
+        hint.textContent = SVC_RULE_HINT[k] ?? '';
+        sayNow();
+        ask(true);
+    };
+    const reread = async () => {
+        const list = await api('/api/thresholds');
+        if (list.status === 401) { showLogin(); return; }
+        if (list.ok) { rows = list.overrides || []; if (lastThresholds !== null) renderThresholds(list); }
+        sayNow();
+    };
+    const body = (kind, enabled) => ({
+        kind,
+        host: scope.value === 'host-kind' ? device : null,
+        code: scope.value === 'code' ? check.code : null,
+        warn: enabled && !SVC_YES_NO.has(kind) && warn.value !== '' ? Number(warn.value) : null,
+        crit: enabled && !SVC_YES_NO.has(kind) && crit.value !== '' ? Number(crit.value) : null,
+        enabled, note: note.value,
+    });
+    const finish = async (results, done) => {
+        const bad = results.filter((r) => !r.ok);
+        if (results.some((r) => r.status === 401)) return;
+        msg.textContent = bad.length === 0 ? (results.length === 1 ? (results[0].detail || done) : `${results.length} ${done}`)
+            : `${results.length - bad.length} of ${results.length} done; refused: ${bad.map((r) => r.detail || r.status).join('; ')}`;
+        await reread();
+        // The card and what governs follow from the device's own answer.
+        if (currentDevice === device) await showDevice(device);
+    };
+    const everywhere = (verb) => scope.value !== 'kind' || window.confirm(
+        `${verb} ${which.value === 'all' ? 'every alert of this kind of check' : `the ${SVC_RULE_LABEL.get(which.value)} alert`} on EVERY check of EVERY device?`
+        + ' A check\'s or a device\'s own setting still outranks it.');
+    f.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (warn.value === '' && crit.value === '') { msg.textContent = 'type a warn level, a crit level, or both'; return; }
+        if (!everywhere('Set this level for')) return;
+        finish([await saveThreshold(body(which.value, true))], 'set');
+    });
+    mute.addEventListener('click', async () => {
+        if (!everywhere('Mute')) return;
+        const results = [];
+        for (const k of chosen()) results.push(await saveThreshold(body(k, false)));
+        finish(results, 'alerts muted - live on the next scan');
+    });
+    turnOn.addEventListener('click', async () => {
+        if (!everywhere('Turn on')) return;
+        finish([await saveThreshold(body(which.value, true))], 'on');
+    });
+    back.addEventListener('click', async () => {
+        const found = chosen().map((k) => rowAt(k)).filter((o) => o !== undefined);
+        if (found.length === 0) return;
+        if (!window.confirm(`Remove what is set here for ${found.map((o) => SVC_RULE_LABEL.get(o.kind) || o.kind).join(', ')} `
+            + `(${scope.options[scope.selectedIndex].textContent})? The next tier, or the default, applies on the next scan.`)) return;
+        const results = [];
+        for (const o of found) {
+            results.push(await api('/api/thresholds/delete', {
+                method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: o.id }),
+            }));
+        }
+        if (results.some((r) => r.status === 401)) { showLogin(); return; }
+        finish(results, 'removed');
+    });
+    close.addEventListener('click', svcRulesHide);
+    for (const el of [warn, crit]) el.addEventListener('input', () => ask(false));
+    scope.addEventListener('change', () => { sayNow(); ask(true); });
+    which.addEventListener('change', sync);
+    f.append(which, scope, warn, crit, note, save, mute, turnOn, back, close, hint, now, msg, advice);
+    box.append(head, f);
+    box.classList.remove('hidden');
+    sync();
+    reread();
+    box.scrollIntoView({ block: 'nearest' });
 }
 
 function svcPresentation(e) {
@@ -2987,6 +3458,13 @@ let svcActionsOpen = null;
 function renderServiceCards(services) {
     const box = $('services');
     if (svcFormDevice !== null && svcFormDevice !== currentDevice) svcFormHide();
+    // The alerts form follows its check through the refresh: what governs
+    // is said again from the rules just fetched, and a check that has gone
+    // takes its form with it.
+    if (svcRulesFor !== null) {
+        const cur = svcRulesDevice === currentDevice ? services.find((e) => e.code === svcRulesFor.code) : undefined;
+        if (cur === undefined) svcRulesHide(); else { svcRulesFor = cur; if (svcRulesNow !== null) svcRulesNow(); }
+    }
     box.classList.toggle('hidden', services.length === 0 && !can('check.write'));
     const wrap = $('service-cards');
     wrap.replaceChildren();
@@ -3014,6 +3492,10 @@ function renderServiceCards(services) {
             actions.push([e.tracked ? 'pause' : 'resume',
                 e.tracked ? 'stop running this check - an open alert for it clears as source-removed' : 'run this check again',
                 () => setTracked(e, !e.tracked)]);
+        }
+        if (can('alertrule.write')) {
+            actions.push(['alerts', 'which of this check\'s alerts raise and at what level, with what a level would have done over its runs',
+                () => svcRulesShow(e)]);
         }
         if (can('check.write')) {
             actions.push(['edit', 'change what this check does', () => svcFormShow(e)]);
@@ -3060,10 +3542,15 @@ function renderServiceCards(services) {
             line.textContent = text;
             card.appendChild(line);
         }
-        if (e.checkRules && Object.values(e.checkRules).some((r) => r.muted)) {
+        // What is set for this check's alerts, when anything is: a mute
+        // first, else that a level is its own or its device's.
+        const mine = Object.entries(e.checkRules || {}).filter(([k]) => svcRuleKinds(e).includes(k)).map(([, r]) => r);
+        const set = mine.some((r) => r.muted) ? 'alerts muted'
+            : mine.some((r) => r.source === 'override' || r.source === 'host override') ? 'alert levels set' : '';
+        if (set !== '') {
             const th = document.createElement('div');
             th.className = 'muted small card-clip';
-            th.textContent = 'alerts muted';
+            th.textContent = set;
             card.appendChild(th);
         }
         wrap.appendChild(card);
@@ -3315,9 +3802,43 @@ function removeInterfaceButton(e) {
 const IF_RULES = [
     ['if-down', 'link down'], ['if-errors', 'errors'],
     ['if-discards', 'discards'], ['if-util', 'utilization'],
+    // Link flapping (SLICE-LINK-BOUNCE-PLAN.md step 3): a level like the
+    // three before it, and the one with no shipped default - it alerts once
+    // a level is set here.
+    ['if-flap', 'link flapping'],
+    // A port up slower than it was (alerts/speeddrop.ts): yes or no, like
+    // link down - and, unlike it, off until turned on.
+    ['if-speed', 'speed drop'],
 ];
 const IF_RULE_LABEL = new Map(IF_RULES);
+/** The interface rules with no level: on or off, and Turn on beside Mute. */
+const IF_YES_NO = new Set(['if-down', 'if-speed']);
+/** The speed-drop alert is ON for this row: it ships off, so any setting
+ *  that is not a mute - the port's own, its device's, everywhere - is on. */
+function speedDropOn(e) {
+    const r = e.ifRules?.['if-speed'];
+    return r !== undefined && r.muted === false && r.source !== 'none' && r.source !== 'default';
+}
+// The share of its traffic a port's discards must also reach before they
+// alert (rules.ts DISCARD_SHARE_KIND). Not an alert of its own - it is one
+// number under the discards rule - so it is not in IF_RULES: "all alerts"
+// does not name it and it has no Mute. Its `warn` is the percentage.
+const IF_SHARE_KIND = 'if-discard-share';
+const IF_SHARE_LABEL = 'discards: least share of traffic';
+/** The share this row's discards are judged with now, percent; 0 is none. */
+function discardShareOf(e) {
+    const own = e.ifRules?.[IF_SHARE_KIND];
+    if (own && own.source !== 'none') return own.muted ? 0 : Number(own.warn) || 0;
+    return Number(lastIfRuleDefaults?.[IF_SHARE_KIND]?.warn) || 0;
+}
 let lastIfRuleDefaults = null;
+/** The link-flapping rule's window on this server, minutes (from /api/device). */
+let lastLinkFlapWindowMin = 60;
+/** "the last hour", "the last 30 min" - the flapping rule's window in words. */
+function flapWindowWords() {
+    const m = Math.max(1, Math.round(Number(lastLinkFlapWindowMin) || 60));
+    return m === 60 ? 'the last hour' : m % 60 === 0 ? `the last ${m / 60} hours` : `the last ${m} min`;
+}
 // The device's own link-down setting, from /api/device (2026-10-02):
 // { source, muted, deviceRowId }, null when the server could not resolve it.
 let lastLinkDown = null;
@@ -3336,6 +3857,14 @@ let lastPingLoss = null;
 // fleet's two switches ({ deviceOff, deviceRowId, singleOn, roomOn,
 // singleRowId, roomRowId, minHours }, null when unresolved).
 let lastTempChange = null;
+// SLICE-LOG-RATE-PLAN step 3, from /api/device: the log-rate level that
+// governs the device on screen ({ windowMin, source, muted, levels, fleet,
+// deviceRowId, fleetRowId }, null when unresolved; fleet is the level with
+// this device's own row gone), and - from /api/device/logs - whether it
+// sent any lines in the last 24 hours: true, false, or null while that is
+// not known (not asked yet, or not this account's to see).
+let lastLogRate = null;
+let logCountShown = null;
 
 /** Manual link-down: this device's own row mutes link down for every port
  *  without one, and a port alerts only once turned on. */
@@ -3374,21 +3903,35 @@ function ifScopeWords(source, device) {
 function ifRuleBadge(e) {
     if (!e.ifRules) return null;
     const muted = rowMutedRules(e);
-    const tuned = IF_RULES.filter(([k]) => !e.ifRules[k]?.muted && k !== 'if-down'
+    const tuned = IF_RULES.filter(([k]) => !e.ifRules[k]?.muted && !IF_YES_NO.has(k)
         && e.ifRules[k] && e.ifRules[k].source !== 'default' && e.ifRules[k].source !== 'none');
+    // The rules this row HAS: link flapping with no level anywhere is no
+    // rule at all, and "muted" must not wait on it.
+    const live = IF_RULES.filter(([k]) => e.ifRules[k] && (e.ifRules[k].muted || e.ifRules[k].source !== 'none'));
+    const flapOnly = tuned.length > 0 && tuned.every(([k]) => k === 'if-flap');
     // Link down is yes/no, so a port's own override that is not a mute means
     // ON - on a manual device, the port that alerts. No levels to show.
     const on = linkDownTurnedOn(e);
-    if (muted.length === 0 && tuned.length === 0 && !on) return null;
+    // The share discards must reach, where this row's is not the default.
+    const shareRule = e.ifRules[IF_SHARE_KIND];
+    const shareTuned = Boolean(shareRule) && shareRule.source !== 'default' && shareRule.source !== 'none';
+    // The speed-drop alert, which ships off: on for this row by some setting.
+    const speedOn = speedDropOn(e);
+    if (muted.length === 0 && tuned.length === 0 && !on && !shareTuned && !speedOn) return null;
+    const shareNow = shareTuned ? discardShareOf(e) : 0;
     const lines = [
         ...muted.map(([k, l]) => `${l}: muted (${ifScopeWords(e.ifRules[k].source, currentDevice)})`),
         ...(on ? [`link down: alerting (${ifScopeWords(e.ifRules['if-down'].source, currentDevice)})`] : []),
+        ...(speedOn ? [`speed drop: alerting (${ifScopeWords(e.ifRules['if-speed'].source, currentDevice)})`] : []),
         ...tuned.map(([k, l]) => `${l}: warn ${e.ifRules[k].warn ?? 'off'} / crit ${e.ifRules[k].crit ?? 'off'} (${ifScopeWords(e.ifRules[k].source, currentDevice)})`),
+        ...(shareTuned ? [`discards: ${shareNow > 0 ? `alert from ${shareNow}% of the traffic` : 'judged on their rate alone'} (${ifScopeWords(shareRule.source, currentDevice)})`] : []),
     ];
-    const text = muted.length === IF_RULES.length ? 'muted'
+    const text = muted.length > 0 && muted.length === live.length ? 'muted'
         : muted.length > 0 ? `${muted.map(([, l]) => l).join(', ')} muted`
             : on && tuned.length === 0 ? 'link down on'
-                : 'custom thresholds';
+                : speedOn && tuned.length === 0 && !shareTuned ? 'speed alert on'
+                    : flapOnly && !on ? 'flapping alert on'
+                        : 'custom thresholds';
     // A span, not pill(): pill() builds a whole cell, and this sits inside
     // the name cell beside the interface's name.
     const b = document.createElement('span');
@@ -3473,7 +4016,7 @@ function portLinkDownButton(e, on) {
 function ifRuleControl(e, tr) {
     const btn = document.createElement('button');
     btn.type = 'button'; btn.className = 'card-gear'; btn.textContent = '⚙';
-    btn.title = 'Mute this interface\'s alerts, or set its error, discard and utilization thresholds';
+    btn.title = 'Mute this interface\'s alerts, set its error, discard and utilization thresholds, or turn on a link-down, link-flapping or speed-drop alert';
     btn.addEventListener('click', (ev) => {
         ev.stopPropagation();   // the row itself opens the history chart
         const next = tr.nextElementSibling;
@@ -3485,9 +4028,12 @@ function ifRuleControl(e, tr) {
         const f = document.createElement('form');
         f.className = 'th-form row';
         const which = document.createElement('select');
-        for (const [v, l] of [['all', 'all alerts'], ...IF_RULES]) {
+        // The share sits under the discards rule it belongs to.
+        const offered = IF_RULES.flatMap((r) => (r[0] === 'if-discards' ? [r, [IF_SHARE_KIND, IF_SHARE_LABEL]] : [r]));
+        for (const [v, l] of [['all', 'all alerts'], ...offered]) {
             const o = document.createElement('option'); o.value = v; o.textContent = l; which.appendChild(o);
         }
+        which.setAttribute('aria-label', 'which alert');
         const scope = document.createElement('select');
         for (const [v, l] of [['code', 'this interface'], ['host-kind', `every interface on ${currentDevice}`], ['kind', 'every interface everywhere']]) {
             const o = document.createElement('option'); o.value = v; o.textContent = l; scope.appendChild(o);
@@ -3502,22 +4048,57 @@ function ifRuleControl(e, tr) {
         // way a port alerts on a device whose link-down alerts are manual,
         // because the narrower scope's setting outranks the wider one.
         const turnOn = document.createElement('button'); turnOn.type = 'button'; turnOn.textContent = 'Turn on';
-        turnOn.title = 'Alert on link down at the chosen scope, even where a wider scope mutes it - how a port alerts on a device whose link-down alerts are manual';
+        turnOn.title = 'Alert on the chosen rule at the chosen scope, even where a wider scope mutes it - how a port alerts on link down on a device whose link-down alerts are manual, and how the speed-drop alert, which ships off, is turned on';
         const msg = document.createElement('span'); msg.className = 'muted small';
         // Levels only mean something for the three rate rules. The inputs
         // prefill with what applies now: this row's override, else the
         // server's effective default.
         const syncLevels = () => {
             const k = which.value;
-            const leveled = k !== 'all' && k !== 'if-down';
+            const yesNo = IF_YES_NO.has(k);
+            const leveled = k !== 'all' && !yesNo;
+            // The share is one number: no crit beside it, and nothing to mute
+            // (0 is how a port is judged on its rate alone).
+            const share = k === IF_SHARE_KIND;
             for (const el of [warn, crit, save]) el.classList.toggle('hidden', !leveled);
-            turnOn.classList.toggle('hidden', k !== 'if-down');
+            crit.classList.toggle('hidden', !leveled || share);
+            mute.classList.toggle('hidden', share);
+            turnOn.classList.toggle('hidden', !yesNo);
             warn.value = ''; crit.value = '';
-            if (!leveled) return;
-            const cur = e.ifRules?.[k] && !e.ifRules[k].muted ? e.ifRules[k] : lastIfRuleDefaults?.[k];
-            if (cur?.warn !== null && cur?.warn !== undefined) warn.value = String(cur.warn);
-            if (cur?.crit !== null && cur?.crit !== undefined) crit.value = String(cur.crit);
+            // Link flapping's level is a count, and there is none until one
+            // is typed: say what is counted, and over how long.
+            const flap = k === 'if-flap';
+            warn.placeholder = flap ? 'warn at' : share ? 'at least %' : 'warn';
+            crit.placeholder = flap ? 'crit at' : 'crit';
+            warn.title = crit.title = flap
+                ? `link drops in ${flapWindowWords()}: bounces between two polls, and drops a poll saw`
+                : share ? 'percent of the traffic that way; 0 judges discards on their rate alone' : '';
+            const shareNow = discardShareOf(e);
+            msg.textContent = flap
+                ? `drops in ${flapWindowWords()} - a bounce between two polls or a drop a poll saw. No level, no alert: 3 is a place to start.`
+                : k === 'if-speed' ? 'Warns while this port is up at less than the speed it had - an uplink that came back slower. Off until turned on. It stays until the speed is back, or the port\'s speed is set by hand.'
+                : share ? 'Discards alert only where they are at least this share of the traffic that way - packets worked out from bits, at 1,500 bytes each. 0 judges them on their rate alone.'
+                    : k === 'if-discards' && shareNow > 0 ? `counted only where they are at least ${shareNow}% of the traffic that way`
+                        : '';
+            if (leveled) {
+                const cur = e.ifRules?.[k] && !e.ifRules[k].muted ? e.ifRules[k] : lastIfRuleDefaults?.[k];
+                if (cur?.warn !== null && cur?.warn !== undefined) warn.value = String(cur.warn);
+                if (cur?.crit !== null && cur?.crit !== undefined) crit.value = String(cur.crit);
+            }
+            ask(true);
         };
+        // What the levels would have done over this port's history (the
+        // advisor): for the three rates, and for flapping, which it
+        // replays from the link record. Link down and the speed drop are
+        // yes/no.
+        const advice = document.createElement('div');
+        advice.className = 'th-advice muted';
+        const ask = adviceFor(advice, () => (['if-errors', 'if-discards', 'if-util', 'if-flap', IF_SHARE_KIND].includes(which.value) && e.code ? {
+            code: e.code, kind: which.value, warn: levelTyped(warn), crit: which.value === IF_SHARE_KIND ? null : levelTyped(crit),
+            wide: scope.value === 'code' ? '' : 'this interface',
+        } : null));
+        for (const el of [warn, crit]) el.addEventListener('input', () => ask(false));
+        scope.addEventListener('change', () => ask(true));
         which.addEventListener('change', syncLevels);
         syncLevels();
         const bodyFor = (kind, enabled) => ({
@@ -3525,7 +4106,7 @@ function ifRuleControl(e, tr) {
             host: scope.value === 'host-kind' ? currentDevice : null,
             code: scope.value === 'code' ? e.code : null,
             warn: enabled && warn.value !== '' ? Number(warn.value) : null,
-            crit: enabled && crit.value !== '' ? Number(crit.value) : null,
+            crit: enabled && kind !== IF_SHARE_KIND && crit.value !== '' ? Number(crit.value) : null,
             enabled, note: note.value,
         });
         const finish = async (results) => {
@@ -3553,11 +4134,12 @@ function ifRuleControl(e, tr) {
             finish(results);
         });
         turnOn.addEventListener('click', async () => {
+            const k = IF_YES_NO.has(which.value) ? which.value : 'if-down';
             if (scope.value === 'kind' && !window.confirm(
-                'Turn link down ON for every interface everywhere? A device\'s or a port\'s own setting still outranks it.')) return;
-            finish([await saveThreshold(bodyFor('if-down', true))]);
+                `Turn ${IF_RULE_LABEL.get(k)} ON for every interface everywhere? A device's or a port's own setting still outranks it.`)) return;
+            finish([await saveThreshold(bodyFor(k, true))]);
         });
-        f.append(which, scope, warn, crit, note, save, mute, turnOn, msg);
+        f.append(which, scope, warn, crit, note, save, mute, turnOn, msg, advice);
         td.appendChild(f);
         row.appendChild(td);
         tr.after(row);
@@ -3619,6 +4201,66 @@ function degradedNote(dev) {
     return `intermittent ICMP since ${since}`;
 }
 
+// --- when a port last changed (slice 72, SLICE-LINK-BOUNCE-PLAN.md step 2) -----
+//
+// A poll reads a port's state at the instant it asks; the agent remembers
+// when the port last changed (ifLastChange), and the server turns that into
+// one of five things it KNOWS (src/collector/linkchange.ts linkView). The
+// cell says which, in a few words, with the sentence on hover - never a
+// blank, because a blank beside a green "up" reads as "stable" and for an
+// agent that reports nothing it is not known to be.
+
+/** ifOperStatus in words, for a link row and a chart mark. */
+const OPER_WORDS = ['', 'up', 'down', 'testing', 'unknown', 'dormant', 'not present', 'lower layer down'];
+const operWord = (v) => (v === null || v === undefined ? 'unknown' : OPER_WORDS[v] ?? `state ${v}`);
+
+function lastChangeCell(e) {
+    const td = document.createElement('td');
+    td.className = 'iflc';
+    const lc = e.lastChange;
+    if (!lc) return td;
+    const s = document.createElement('span');
+    switch (lc.state) {
+        case 'at':
+            s.textContent = fmtAgo(lc.ts);
+            s.title = `${fmtWhen(lc.ts)}, by its agent's own clock - at least one change, the last at this time`;
+            break;
+        case 'seen':
+            s.textContent = `about ${fmtAgo(lc.ts)}`;
+            s.title = `its state changed between two polls, noticed ${fmtWhen(lc.ts)} - its agent gave no time for the change`;
+            break;
+        case 'none': {
+            const dev = lastDevices.find((d) => d.name === currentDevice);
+            const up = dev && dev.uptime_s !== null && dev.uptime_s !== undefined ? fmtRuntime(dev.uptime_s) : '';
+            s.textContent = 'none since agent start';
+            s.className = 'muted';
+            s.title = 'its agent reports no change on this port since the agent started'
+                + (up ? ` (${up} ago)` : '') + ' - a restart of the agent starts this again';
+            break;
+        }
+        case 'untimed':
+            s.textContent = 'not timed by agent';
+            s.className = 'muted';
+            s.title = 'this agent does not time link changes: a change two polls saw left its value where it was, '
+                + 'or the value it gives cannot be read as a time';
+            break;
+        default:
+            s.textContent = 'not reported';
+            s.className = 'muted';
+            s.title = 'this agent does not answer when the port last changed (ifLastChange)';
+    }
+    td.appendChild(s);
+    const n = Number(e.bounces24h ?? 0);
+    if (n > 0) {
+        const b = badge(`${n} bounce${n === 1 ? '' : 's'}`, 'badge warn');
+        b.title = `${n} bounce${n === 1 ? '' : 's'} recorded in the last 24 hours: up or down at the polls either side, `
+            + 'and changed in between. Each is at least one - the agent keeps only the time of the last. '
+            + 'The timeline below has each.';
+        td.append(' ', b);
+    }
+    return td;
+}
+
 function renderEntities(data) {
     // A REDRAW IS A DATA REFRESH, and an open editor is user state the data
     // knows nothing about. The 10s refresh cycle re-renders this panel, and
@@ -3636,6 +4278,7 @@ function renderEntities(data) {
         lastPollSlots = data.pollSlots ?? null;
         lastAvailability = data.availability24h ?? null;
         lastIfRuleDefaults = data.ifRuleDefaults ?? null;
+        lastLinkFlapWindowMin = data.linkFlapWindowMin ?? 60;
         lastLinkDown = data.linkDown ?? null;
         syncLinkDownControl();
         lastRestartAlerts = data.restartAlerts ?? null;
@@ -3648,6 +4291,8 @@ function renderEntities(data) {
         syncPingLossControls();
         lastTempChange = data.tempChange ?? null;
         syncTempChangeControl();
+        lastLogRate = data.logRate ?? null;
+        syncLogRateControl();
     }
 
     // THE SPLIT on kind (sensors slice): sensors become the cards above the
@@ -3765,6 +4410,8 @@ function renderEntities(data) {
             speedCell(e),
             stale ? stalePill()
                 : pill(state, `badge ${state === 'up' ? 'ok' : state === 'down' ? 'fail' : ''}`),
+            // A stale row's last change is as unknown as its state.
+            stale ? cell('') : lastChangeCell(e),
             cell(stale ? '' : fmtBps(e.lv_v0), 'num'),
             cell(stale ? '' : fmtBps(e.lv_v1), 'num'),
             stale ? cell('', 'num') : errCell,
@@ -3783,6 +4430,7 @@ function renderEntities(data) {
             // untracked clones from an index re-deal pinpointable among
             // the live untracked rows they hide between.
             stale ? stalePill() : pill('untracked', 'badge'),
+            cell(''),
             cell('', 'num'), cell('', 'num'), cell('', 'num'), cell('', 'num'),
             // A short line, the explanation on hover: these sentences were
             // what stretched an untracked row to two and three lines.
@@ -3792,6 +4440,8 @@ function renderEntities(data) {
                 : titledCell('not watched', 'not watched - no alerts, no new readings'),
         ]);
         tr.appendChild(trackTd);
+        // By its code, for an alert's page to find its row (openPendingRule).
+        if (e.code) tr.dataset.code = e.code;
         if (stale && e.code && can('device.delete')) trackTd.appendChild(removeInterfaceButton(e));
         // The rule gear beside untrack, admin-only like the sensor gear
         // (alertrule.write is an admin permission). Offered on tracked rows
@@ -4038,6 +4688,72 @@ function renderEntities(data) {
     const el = $('device-msg');
     el.textContent = msg;
     el.classList.toggle('hidden', msg === '');
+    openPendingRule();
+}
+
+// FROM AN ALERT TO ITS RULE (2026-11-24). The advisor - what a level would
+// have done over a sensor's, a port's or a check's own history - lives under
+// the level forms on this page, and nothing on an alert's page led here: the
+// operator, with an alert open in front of them, asked where it was. The
+// alert's page now names the rule it wants (ruleTarget) and this opens that
+// rule's form once the device's entities are on the page, by pressing the
+// same cog a person would - so what opens is the form as built, with the
+// advisor asked as it always is.
+let pendingRule = null;
+
+/** Set a rule form's "which alert" to the alert's own rule, where it offers it. */
+function pickRule(select, kind) {
+    if (!select || ![...select.options].some((o) => o.value === kind)) return;
+    select.value = kind;
+    select.dispatchEvent(new Event('change'));
+}
+
+function openPendingRule() {
+    const p = pendingRule;
+    if (p === null) return;
+    pendingRule = null;
+    // Asked for from an alert's page a moment ago, for the device now on
+    // screen - or it is nobody's: a page that failed to load, or was left,
+    // must not pop a form open on a later visit.
+    if (p.device !== currentDevice || Date.now() - p.at > 15000) return;
+    const gone = (what) => {
+        const el = $('device-msg');
+        el.textContent = `${what} is not on this page now - it is no longer watched, or it is past the rows shown`;
+        el.classList.remove('hidden');
+    };
+    const byCode = (root, sel) => [...$(root).querySelectorAll(sel)].find((x) => x.dataset.code === p.code) ?? null;
+    if (p.form === 'lograte') {
+        setDeviceEditOpen(true);
+        $('dev-lograte-warn').focus();     // the form's own focusin asks the advisor
+        $('dev-lograte-form').scrollIntoView({ block: 'center' });
+        return;
+    }
+    if (p.form === 'sensor') {
+        const card = byCode('sensor-cards', '.card');
+        const gear = card?.querySelector('.card-gear');
+        if (!gear) { gone("that alert's sensor"); return; }
+        if (!card.querySelector('.th-form')) {
+            // The cog closes settings it finds open; these are to end up open.
+            openCardSettings.delete(p.code);
+            gear.click();
+        }
+        card.scrollIntoView({ block: 'center' });
+        return;
+    }
+    if (p.form === 'port') {
+        const tr = byCode('entities', 'tbody tr');
+        const gear = tr?.querySelector('.card-gear');
+        if (!gear) { gone("that alert's interface"); return; }
+        if (!tr.nextElementSibling?.classList.contains('th-row')) gear.click();
+        pickRule(tr.nextElementSibling?.querySelector('select[aria-label="which alert"]'), p.kind);
+        tr.scrollIntoView({ block: 'center' });
+        return;
+    }
+    const check = lastEntities.find((e) => e.source === 'probe' && e.code === p.code);
+    if (!check) { gone("that alert's check"); return; }
+    svcRulesShow(check);
+    pickRule($('svc-rules').querySelector('select[aria-label="which alert"]'), p.kind);
+    $('svc-rules').scrollIntoView({ block: 'center' });
 }
 
 /**
@@ -4082,13 +4798,19 @@ function renderDeviceHeader() {
     // is behind the one its RouterOS offers.
     const rawDescr = String(d?.sys_descr ?? '').trim();
     const fwLags = !!(d?.fw_version && d?.fw_upgrade && d.fw_version !== d.fw_upgrade);
-    for (const [label, value, tip] of [
-        ['OS', deviceOs(d), rawDescr !== '' ? `the agent's own description (read on every poll):\n${rawDescr}` : ''],
-        ['Hardware', deviceHardware(d), d?.hw_model ? "the device model, from the vendor's own tree or ENTITY-MIB"
-            : 'the processor model, from HOST-RESOURCES - the agent names no device model'],
+    // Slice 78: a typed model or serial wins and is marked; the serial is
+    // the agent's own otherwise - a stack's members joined in the one value.
+    for (const [label, value, tip, typed] of [
+        ['OS', deviceOs(d), rawDescr !== '' ? `the agent's own description (read on every poll):\n${rawDescr}` : '', false],
+        ['Hardware', deviceHardware(d), d?.model_typed ? typedTip(d.model_typed, d.hw_model)
+            : d?.hw_model ? "the device model, from the vendor's own tree or ENTITY-MIB"
+                : 'the processor model, from HOST-RESOURCES - the agent names no device model', !!d?.model_typed],
+        ['Serial', deviceSerial(d), d?.serial_typed ? typedTip(d.serial_typed, d.serial)
+            : "the serial number the agent gives: its vendor's own tree, or ENTITY-MIB's chassis rows - a stack's members, joined",
+        !!d?.serial_typed],
         ['Boot firmware', d?.fw_version ? (fwLags ? `${d.fw_version} - RouterOS offers ${d.fw_upgrade}` : d.fw_version) : null,
             fwLags ? 'the RouterBOOT installed is behind the one this RouterOS ships: System > RouterBOARD > Upgrade, then reboot'
-                : 'the RouterBOOT installed (MIKROTIK-MIB)'],
+                : 'the RouterBOOT installed (MIKROTIK-MIB)', false],
     ]) {
         const text = firstLine(value);
         if (text === '') continue;
@@ -4097,6 +4819,12 @@ function renderDeviceHeader() {
         k.className = 'muted';
         k.textContent = `${label} `;
         part.append(k, document.createTextNode(text));
+        if (typed) {
+            const t = document.createElement('span');
+            t.className = 'muted';
+            t.textContent = ' (typed)';
+            part.appendChild(t);
+        }
         if (label === 'Boot firmware' && fwLags) part.classList.add('warn-text');
         part.title = tip;
         ident.appendChild(part);
@@ -4158,6 +4886,16 @@ async function showDevice(name) {
     // the 10s refresh never writes over what someone is typing.
     if (arriving) { $('dev-notes').value = known?.notes ?? ''; $('notes-msg').textContent = ''; }
     renderDeviceNotes();
+    // Slice 78: the typed model and serial start from what is saved, on
+    // arrival only; each box's placeholder says what the agent gives, which
+    // is what a blank box leaves on the page.
+    if (arriving) {
+        $('dev-model').value = known?.model_typed ?? '';
+        $('dev-serial').value = known?.serial_typed ?? '';
+        $('hardware-msg').textContent = '';
+    }
+    $('dev-model').placeholder = known?.hw_model ? `the agent says ${known.hw_model}` : 'the agent names none';
+    $('dev-serial').placeholder = known?.serial ? `the agent says ${known.serial}` : 'the agent gives none';
     $('dev-transient').checked = known?.transient === true;
     $('transient-msg').textContent = '';
     $('dev-muted').checked = known?.alerts_muted === true;
@@ -4172,6 +4910,8 @@ async function showDevice(name) {
         lastChangeAlerts = null; $('change-msg').textContent = ''; syncChangeControl();
         lastPingLoss = null; $('outside-msg').textContent = ''; $('pingloss-msg').textContent = ''; syncPingLossControls();
         lastTempChange = null; $('tempchange-msg').textContent = ''; syncTempChangeControl();
+        lastLogRate = null; logCountShown = null; logRateTyped = false; $('lograte-msg').textContent = '';
+        $('dev-lograte-scope').value = 'device'; syncLogRateControl(); forgetLogRateAdvice();
         openCardSettings.clear();
     }
     if (arriving) setDeviceEditOpen(false);
@@ -4208,7 +4948,11 @@ async function showDevice(name) {
         timelineAll = false;
         renderTimeline();
         loadTimeline(true).catch(() => {});
+        // The last device's log lines are not this one's (its level was
+        // dropped above, with the other settings).
+        $('device-logcount').classList.add('hidden');
     }
+    loadDeviceLogCount(name).catch(() => {});
     const r = await api(`/api/device?name=${encodeURIComponent(name)}`);
     if (r.status === 401) { showLogin(); return; }
     if (currentDevice !== name) return;
@@ -4272,7 +5016,7 @@ $('rename-form').addEventListener('submit', async (e) => {
     // and windows, policies and board tiles used to vanish (review 7).
     const carried = [
         [r.alerts, 'alert'], [r.overrides, 'override'], [r.windows, 'maintenance window'],
-        [r.policies, 'notify policy'], [r.boards, 'board'],
+        [r.policies, 'notify policy'], [r.boards, 'board'], [r.rules, 'syslog/trap rule'],
     ].filter(([n]) => n > 0).map(([n, what]) => `${n} ${what}${n === 1 ? '' : 's'}`);
     msg.textContent = `renamed from ${from}${carried.length ? `, carried: ${carried.join(', ')}` : ''}`;
     await refresh();
@@ -4358,6 +5102,31 @@ $('notes-form').addEventListener('submit', async (e) => {
     const d = await api('/api/devices');
     if (d.ok) renderDevices(d);
     renderDeviceNotes();
+});
+
+// --- a typed model and serial (slice 78) --------------------------------------------
+//
+// For the devices whose agent names neither. Both boxes are sent every time:
+// the route stores what it is given, and a blank one is "none" - the agent's
+// own value, where there is one, is on the page again.
+$('hardware-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    if (currentDevice === null) return;
+    const name = currentDevice;
+    const r = await api('/api/device/hardware', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, model: $('dev-model').value, serial: $('dev-serial').value }),
+    });
+    if (r.status === 401) { showLogin(); return; }
+    if (!r.ok) { $('hardware-msg').textContent = r.detail || `refused (${r.status})`; return; }
+    // The server's values, not the boxes': it trims, and the boxes should
+    // hold what is stored.
+    if (currentDevice === name) { $('dev-model').value = r.model ?? ''; $('dev-serial').value = r.serial ?? ''; }
+    $('hardware-msg').textContent = !r.changed ? 'nothing changed'
+        : r.model === null && r.serial === null ? 'cleared - the agent\u2019s own values show again' : 'saved';
+    const d = await api('/api/devices');
+    if (d.ok) renderDevices(d);
+    renderDeviceHeader();
 });
 
 // Slice 25 quiet 2: the transient declaration, saved the moment it is made.
@@ -4581,7 +5350,7 @@ $('dev-change-alerts').addEventListener('change', async () => {
         return;
     }
     $('change-msg').textContent = want
-        ? 'ON - a change to its OS, hardware or boot firmware raises a warn for 30 minutes'
+        ? 'ON - a change to its OS, hardware, boot firmware or serial number raises a warn for 30 minutes'
         : 'OFF - changes are still recorded on its timeline, and raise nothing';
     await showDevice(currentDevice);
 });
@@ -4734,6 +5503,15 @@ async function loadTimeline(force = false) {
     renderTimeline();
 }
 
+/** "10 Gb/s", "2.5 Gb/s", "100 Mb/s": a link's speed, from bits a second. */
+function linkSpeedWords(bps) {
+    const trim = (v) => String(Math.round(v * 100) / 100);
+    if (!(bps > 0)) return 'no speed';
+    if (bps >= 1e9) return `${trim(bps / 1e9)} Gb/s`;
+    if (bps >= 1e6) return `${trim(bps / 1e6)} Mb/s`;
+    return `${trim(bps / 1e3)} kb/s`;
+}
+
 /** One row's two phrases - what happened, and the detail - as text. */
 function timelineWords(e) {
     const d = e.data || {};
@@ -4754,6 +5532,31 @@ function timelineWords(e) {
         // Slice 66: its OS, hardware or boot firmware, old and new.
         case 'change': return [`${CHANGE_WORDS[d.field] ?? d.field ?? 'identity'} changed`,
             `${d.old ?? '?'} → ${d.new ?? '?'}` + (d.planned ? ' - inside a maintenance window' : '')];
+        // Slices 71 and 72: a port's link changes, at the agent's own time
+        // when it gave one. "At least once": the agent keeps only the last.
+        case 'link': {
+            const port = `${e.text || 'a port'}${d.alias ? ` (${d.alias})` : ''}`;
+            const untimed = d.dated ? '' : ' - noticed at this poll; its agent gave no time for it';
+            if (d.what === 'bounce') {
+                return ['link bounced', `${port}: ${operWord(d.to)} at the polls either side, and it changed `
+                    + `at least once between them${untimed}`];
+            }
+            const moved = d.from === d.to ? `${operWord(d.to)} at both polls` : `${operWord(d.from)} → ${operWord(d.to)}`;
+            return [d.what === 'admin' ? 'port changed by an admin' : `link ${operWord(d.to)}`, `${port}: ${moved}${untimed}`];
+        }
+        // Slice 77: a tracked port's speed, description or name, old and
+        // new. The strings are the device's own, and are text here.
+        case 'port-change': {
+            const port = `${e.text || 'a port'}${d.alias ? ` (${d.alias})` : ''}`;
+            const win = d.planned ? ' - inside a maintenance window' : '';
+            if (d.field === 'speed') {
+                const was = Number(d.old), is = Number(d.new);
+                return [is < was ? 'port speed dropped' : 'port speed rose',
+                    `${port}: ${linkSpeedWords(was)} → ${linkSpeedWords(is)}, as advertised with the link up${win}`];
+            }
+            const said = (s) => (s === '' || s === null || s === undefined ? '(none)' : `"${s}"`);
+            return [d.field === 'name' ? 'port renamed' : 'port description changed', `${port}: ${said(d.old)} → ${said(d.new)}${win}`];
+        }
         case 'maintenance': return [d.repeating ? 'repeating window' : 'maintenance window',
             `until ${fmtWhen(e.until)}`
             + (d.scope && d.scope !== 'device' ? ` (${d.scope === 'all' ? 'everything' : `${d.scope} ${d.target}`})` : '')
@@ -4807,7 +5610,7 @@ function renderTimeline() {
     const range = $('timeline-range').selectedOptions[0]?.textContent ?? '';
     $('timeline-empty').classList.toggle('hidden', !loaded || events.length > 0);
     $('timeline-empty').textContent = loaded && events.length === 0
-        ? `nothing recorded for this device in the last ${range} - no alerts, ping changes, restarts or maintenance` : '';
+        ? `nothing recorded for this device in the last ${range} - no alerts, ping changes, link changes, restarts or maintenance` : '';
     // "2 events in the last 24 hours" (2026-10-16, operator): not all of
     // them are alerts, and the count is of the range chosen just below.
     $('timeline-title').textContent = !loaded ? `Events in the last ${range}`
@@ -4835,9 +5638,10 @@ $('device-logs').addEventListener('click', () => {
 /**
  * The timeline drawn on a chart: restarts and ping changes as dotted
  * markers, the charted entity's own alerts and the device-level ones
- * (device down, restart) as dashed, maintenance as a band. Other entities'
- * alerts stay off - an interface chart that marks every sensor's breach
- * says nothing about the interface.
+ * (device down, restart) as dashed, maintenance as a band, and a charted
+ * port's own link changes. Other entities' alerts and other ports' changes
+ * stay off - an interface chart that marks every sensor's breach says
+ * nothing about the interface.
  */
 const DEVICE_LEVEL_ALERTS = new Set(['device-down', 'reboot']);
 function chartMarks(tl, code) {
@@ -4858,6 +5662,17 @@ function chartMarks(tl, code) {
         } else if (e.kind === 'maintenance' && e.until) {
             bands.push({ from: t, to: Date.parse(e.until) / 1000,
                 label: d.repeating ? 'in a repeating maintenance window' : 'in a maintenance window' });
+        } else if (e.kind === 'link' && code && d.code === code) {
+            // The charted port's own link changes (slice 72) - a bounce is
+            // the one thing its line cannot show: both points beside it
+            // read "up".
+            const untimed = d.dated ? '' : ' (noticed at this poll; not timed by its agent)';
+            if (d.what === 'bounce') {
+                markers.push({ t, cls: 'bounce', label: `link bounced - at least once between two polls${untimed}` });
+            } else {
+                markers.push({ t, cls: d.to === 1 ? 'up' : 'down',
+                    label: `${d.what === 'admin' ? 'changed by an admin: ' : 'link '}${operWord(d.from)} to ${operWord(d.to)}${untimed}` });
+            }
         }
     }
     return { markers, bands };
@@ -5112,6 +5927,336 @@ $('policy-form').addEventListener('submit', async (e) => {
     if (r.ok) { $('policy-target').value = ''; $('policy-note').value = ''; refresh(); }
 });
 
+// --- who is told (SLICE-NOTIFY-ROUTING-PLAN.md, step 3) --------------------------
+//
+// System, Notifications: the channels as the environment set them (read-only,
+// each with a test), everyone's list, the routes, and "who is told about" a
+// device. The server decides everything - what is refused, who a route
+// reaches - and this draws its answers; every address is text, never markup.
+
+let notifyData = null;
+/** The route being changed, or null while the form adds one. */
+let notifyEditing = null;
+
+const routeGroupWords = (r) => (r.scope === 'outside' ? 'outside services' : `${r.scope}: ${r.target}`);
+
+async function notifyTest(body, msgEl) {
+    msgEl.textContent = 'sending...';
+    const r = await api('/api/notify/test', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (r.status === 401) { showLogin(); return; }
+    msgEl.textContent = r.detail || (r.ok ? 'sent' : `refused (${r.status})`);
+}
+
+function notifyButton(text, title, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = text;
+    if (title) b.title = title;
+    b.addEventListener('click', onClick);
+    return b;
+}
+
+function renderNotify(d) {
+    notifyData = d;
+    const write = can('notify.write');
+    // CHANNELS: how each leaves, as the environment has it. Never a secret -
+    // the server sends "a login is set", not the login.
+    const ch = d.channels || {};
+    const tb = $('notify-channels').querySelector('tbody');
+    tb.replaceChildren();
+    const STATE = { on: ['on', 'badge ok'], half: ['half set', 'badge fail'], off: ['off', 'badge'] };
+    const rows = [
+        ['email', ch.email, ch.email?.relay
+            ? `relay ${ch.email.relay} (${ch.email.mode}), from ${ch.email.from || '(no From set)'}${ch.email.login ? ', with a login' : ''}`
+            : 'no relay set (ALERT_SMTP_HOST)'],
+        ['ntfy', ch.ntfy, ch.ntfy?.server ? `server ${ch.ntfy.server}${ch.ntfy.token ? ', with a token' : ''}` : 'no server set (ALERT_NTFY_SERVER)'],
+        ['syslog', ch.syslog, ch.syslog?.target ? `forwarded to ${ch.syslog.target} - every alert, whatever the routes say` : 'no target set (ALERT_SYSLOG_HOST)'],
+    ];
+    for (const [name, c, how] of rows) {
+        const [word, cls] = STATE[c?.state] ?? STATE.off;
+        const missing = (c?.missing || []).length > 0 ? ` - not set: ${c.missing.join(', ')}` : '';
+        const act = cell('');
+        if (write && c?.state === 'on') {
+            act.appendChild(notifyButton('Test', name === 'syslog' ? 'send a test line to the syslog target'
+                : `send a test message to everyone by ${name}`, () => notifyTest({ channel: name }, $('notify-channels-msg'))));
+        }
+        tb.appendChild(rowEl([cell(name), pill(word, cls), cell(how + missing, c?.state === 'half' ? 'cell-warn' : 'muted'), act]));
+    }
+
+    // EVERYONE: the page's to set, unless the environment already says.
+    const ev = d.everyone || { emails: [], ntfyTopic: null, from: {} };
+    const envEmails = ev.from?.emails === 'environment';
+    const envTopic = ev.from?.topic === 'environment';
+    const emailsEl = $('notify-everyone-emails');
+    const topicEl = $('notify-everyone-topic');
+    if (document.activeElement !== emailsEl) emailsEl.value = (ev.emails || []).join(', ');
+    if (document.activeElement !== topicEl) topicEl.value = ev.ntfyTopic || '';
+    emailsEl.disabled = envEmails || !write;
+    topicEl.disabled = envTopic || !write;
+    // Both halves the environment's: there is nothing here to save.
+    $('notify-everyone-form').querySelector('button[type="submit"]').disabled = envEmails && envTopic;
+    emailsEl.title = envEmails ? 'set in the environment (ALERT_SMTP_TO) - change it there, or unset it to keep the list here' : '';
+    topicEl.title = envTopic ? 'set in the environment (ALERT_NTFY_TOPIC) - change it there, or unset it to keep the topic here' : '';
+    if ($('notify-everyone-msg').textContent === '') {
+        $('notify-everyone-msg').textContent = [
+            envEmails ? 'addresses set in the environment (ALERT_SMTP_TO)' : '',
+            envTopic ? 'topic set in the environment (ALERT_NTFY_TOPIC)' : '',
+        ].filter(Boolean).join('; ');
+    }
+
+    // ROUTES.
+    const routes = d.routes || [];
+    const rt = $('notify-routes').querySelector('tbody');
+    rt.replaceChildren();
+    for (const r of routes) {
+        const group = cell(routeGroupWords(r));
+        // A group that names nothing now tells nobody: said on the row.
+        if (r.members === 0) {
+            group.classList.add('cell-warn');
+            group.title = r.scope === 'outside' ? 'there are no outside service checks now - this route is told nothing'
+                : `no device has this ${r.scope} now - this route is told nothing until one does`;
+            group.textContent += ' (names nothing now)';
+        }
+        const act = cell('');
+        if (write) {
+            act.append(
+                notifyButton('Test', 'send a test message to this route alone', () => notifyTest({ route: r.id }, $('notify-route-msg'))), ' ',
+                notifyButton('Change', 'load this route into the form below', () => notifyEdit(r)), ' ',
+                notifyButton(r.enabled ? 'Turn off' : 'Turn on', r.enabled ? 'its group goes to everyone again until it is turned on' : '', async () => {
+                    const x = await api('/api/notify/routes/enable', {
+                        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: r.id, enabled: !r.enabled }),
+                    });
+                    $('notify-route-msg').textContent = x.detail || (x.ok ? '' : `refused (${x.status})`);
+                    loadNotify();
+                }), ' ',
+                notifyButton('Remove', '', async () => {
+                    if (!window.confirm(`Remove the route "${r.name}"? Its group goes to everyone again.`)) return;
+                    const x = await api('/api/notify/routes/delete', {
+                        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: r.id }),
+                    });
+                    $('notify-route-msg').textContent = x.detail || (x.ok ? '' : `refused (${x.status})`);
+                    if (notifyEditing === r.id) notifyEdit(null);
+                    loadNotify();
+                }),
+            );
+        }
+        const name = cell(r.name);
+        if (r.note) name.title = r.note;
+        const tr = rowEl([
+            name, group,
+            cell(r.mode === 'instead' ? 'instead of everyone' : 'as well as everyone'),
+            cell(r.minSeverity === 'crit' ? 'crit only' : 'warn and crit'),
+            cell((r.emails || []).join(', ')),
+            cell(r.ntfyTopic || '', 'muted'),
+            act,
+        ]);
+        if (!r.enabled) { tr.classList.add('untracked'); name.textContent += ' (off)'; }
+        rt.appendChild(tr);
+    }
+    $('notify-routes').classList.toggle('hidden', routes.length === 0);
+    $('no-notify-routes').classList.toggle('hidden', routes.length > 0);
+    const on = routes.filter((r) => r.enabled).length;
+    $('notify-sub').textContent = routes.length === 0 ? '' : `${on} route${on === 1 ? '' : 's'} on${routes.length > on ? `, ${routes.length - on} off` : ''}`;
+    renderSummary(d.summary);
+}
+
+// --- the daily summary (src/alerts/daily-summary.ts) ---------------------------------
+//
+// Its own list, its time, and the zone that time is in - the zone of the
+// browser that saves it, as a repeating window's is. The server decides when
+// one is due and what it says; this shows the setting, the record in a line,
+// and what a summary made now would say.
+
+const summaryZone = () => {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
+};
+
+function renderSummary(s) {
+    const state = $('summary-state');
+    if (!s || s.refused !== undefined) {
+        state.textContent = `the daily summary's setting could not be read (${s?.refused ?? 'no answer'})`;
+        return;
+    }
+    state.textContent = s.state;
+    $('summary-sub').textContent = s.enabled ? 'on' : 'off';
+    // What is being typed is not replaced by what was saved.
+    if (!$('summary-form').contains(document.activeElement)) {
+        $('summary-on').checked = s.enabled;
+        $('summary-at').value = s.at;
+        $('summary-emails').value = (s.emails ?? []).join(', ');
+    }
+    const here = summaryZone();
+    const saved = s.updatedTs !== null && s.updatedTs !== undefined;
+    $('summary-tz').textContent = !saved || s.tz === here ? here
+        : `${s.tz} - saving from this browser puts its time in ${here}`;
+    const write = can('notify.write');
+    $('summary-send').disabled = !write || (s.emails ?? []).length === 0 || !s.relay;
+    $('summary-send').title = !s.relay ? 'there is no mail relay set in the environment'
+        : (s.emails ?? []).length === 0 ? 'save an address first'
+            : 'send one to its list now: the last 24 hours, marked as sent by hand';
+}
+
+$('summary-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const r = await api('/api/notify/summary', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            enabled: $('summary-on').checked, at: $('summary-at').value, tz: summaryZone(),
+            emails: $('summary-emails').value,
+        }),
+    });
+    if (r.status === 401) { showLogin(); return; }
+    $('summary-msg').textContent = r.ok ? 'saved' : r.detail || `refused (${r.status})`;
+    if (r.ok) { document.activeElement?.blur(); loadNotify(); }
+});
+
+$('summary-preview').addEventListener('click', async () => {
+    const out = $('summary-text');
+    $('summary-msg').textContent = 'making it...';
+    const r = await api('/api/notify/summary/preview');
+    if (r.status === 401) { showLogin(); return; }
+    $('summary-msg').textContent = r.ok
+        ? `as Send one now would send it to ${r.addresses} address${r.addresses === 1 ? '' : 'es'} - nothing was sent`
+        : r.detail || `refused (${r.status})`;
+    out.classList.toggle('hidden', !r.ok);
+    if (r.ok) out.textContent = `Subject: ${r.subject}\n\n${r.body}`;
+    // The line under the form is as old as the page's last read of it: a
+    // daily one may have gone since (seen on the lab, where it still said
+    // "none sent yet" beside a preview that knew better).
+    summaryStateAgain();
+});
+
+$('summary-send').addEventListener('click', async () => {
+    $('summary-msg').textContent = 'sending...';
+    const r = await api('/api/notify/summary/send', { method: 'POST' });
+    if (r.status === 401) { showLogin(); return; }
+    $('summary-msg').textContent = r.detail || (r.ok ? 'sent' : `refused (${r.status})`);
+    summaryStateAgain();
+});
+
+/** Read the setting's line again, and nothing else of the panel: a route
+ *  half typed in the form above is left as it is. */
+async function summaryStateAgain() {
+    const r = await api('/api/notify');
+    if (r.ok && r.summary && r.summary.refused === undefined) {
+        $('summary-state').textContent = r.summary.state;
+        $('summary-sub').textContent = r.summary.enabled ? 'on' : 'off';
+    }
+}
+
+/** Load a route into the form to change it, or (null) put the form back to adding. */
+function notifyEdit(r) {
+    notifyEditing = r === null ? null : r.id;
+    $('notify-route-name').value = r?.name ?? '';
+    $('notify-route-scope').value = r?.scope ?? 'application';
+    $('notify-route-target').value = r === null || r.scope === 'outside' ? '' : r.target;
+    $('notify-route-emails').value = (r?.emails ?? []).join(', ');
+    $('notify-route-topic').value = r?.ntfyTopic ?? '';
+    $('notify-route-mode').value = r?.mode ?? 'also';
+    $('notify-route-sev').value = r?.minSeverity ?? 'warn';
+    $('notify-route-note').value = r?.note ?? '';
+    $('notify-route-save').textContent = r === null ? 'Add route' : 'Save changes';
+    $('notify-route-cancel').classList.toggle('hidden', r === null);
+    syncNotifyScope();
+    if (r !== null) $('notify-route-name').focus();
+}
+
+/** Outside services is one group: it takes no name. */
+function syncNotifyScope() {
+    const scope = $('notify-route-scope').value;
+    $('notify-route-target').classList.toggle('hidden', scope === 'outside');
+    if (scope !== 'outside') fillGroupSuggestions(scope, 'notify-route-targets');
+}
+$('notify-route-scope').addEventListener('change', syncNotifyScope);
+$('notify-route-target').addEventListener('focus', syncNotifyScope);
+$('notify-route-cancel').addEventListener('click', () => { notifyEdit(null); $('notify-route-msg').textContent = ''; });
+
+async function loadNotify() {
+    if (!can('notify.read')) return;
+    const r = await api('/api/notify');
+    if (r.status === 401) { showLogin(); return; }
+    if (r.ok) renderNotify(r);
+    else $('notify-channels-msg').textContent = r.detail || `could not load (${r.status})`;
+    // An answer left on screen while a route beneath it changed would be the
+    // page saying one thing and the send doing another (seen in the lab
+    // drill: the routes were removed and the answer still named them). So
+    // whenever the lists are read again, the answer showing is asked again.
+    if (notifyWhoShown !== null) notifyWho(notifyWhoShown);
+}
+
+$('notify-everyone-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    // Only the halves the page may set are sent: the environment's are its own.
+    const body = {};
+    if (!$('notify-everyone-emails').disabled) body.emails = $('notify-everyone-emails').value;
+    if (!$('notify-everyone-topic').disabled) body.ntfyTopic = $('notify-everyone-topic').value.trim();
+    const r = await api('/api/notify/everyone', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    if (r.status === 401) { showLogin(); return; }
+    $('notify-everyone-msg').textContent = r.detail || (r.ok ? 'saved' : `refused (${r.status})`);
+    if (r.ok) { document.activeElement?.blur(); loadNotify(); }
+});
+
+$('notify-route-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const scope = $('notify-route-scope').value;
+    const r = await api('/api/notify/routes', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+            id: notifyEditing, name: $('notify-route-name').value, scope,
+            target: scope === 'outside' ? 'services' : $('notify-route-target').value,
+            emails: $('notify-route-emails').value, ntfyTopic: $('notify-route-topic').value.trim(),
+            mode: $('notify-route-mode').value, minSeverity: $('notify-route-sev').value,
+            note: $('notify-route-note').value,
+        }),
+    });
+    if (r.status === 401) { showLogin(); return; }
+    $('notify-route-msg').textContent = r.detail || (r.ok ? 'saved' : `refused (${r.status})`);
+    if (r.ok) { notifyEdit(null); loadNotify(); }
+});
+
+// WHO IS TOLD ABOUT a device: the server runs the dispatch's own match.
+$('notify-who-device').addEventListener('focus', () => {
+    const dl = $('notify-who-devices');
+    dl.replaceChildren();
+    for (const d of lastDevices) { const o = document.createElement('option'); o.value = d.name; dl.appendChild(o); }
+});
+/** The device whose answer is on screen, or null: asked again on every reload of the lists. */
+let notifyWhoShown = null;
+$('notify-who-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    notifyWho($('notify-who-device').value.trim());
+});
+async function notifyWho(device) {
+    const out = $('notify-who');
+    if (device === '') { notifyWhoShown = null; out.replaceChildren(); $('notify-who-msg').textContent = ''; return; }
+    const r = await api(`/api/notify/who?device=${encodeURIComponent(device)}`);
+    if (r.status === 401) { showLogin(); return; }
+    // Replaced once the answer is in hand, so a re-ask does not blink.
+    out.replaceChildren();
+    $('notify-who-msg').textContent = r.ok ? '' : (r.detail || `refused (${r.status})`);
+    notifyWhoShown = r.ok ? device : null;
+    if (!r.ok) return;
+    const groups = (r.groups || []).map((g) => `${g.scope} ${g.target}`);
+    out.appendChild(factLine(r.device, groups.length > 0 ? `in ${groups.join(' and ')}` : 'in no location or application - its alerts go to everyone'));
+    const same = JSON.stringify(r.told?.warn) === JSON.stringify(r.told?.crit);
+    for (const [sev, label] of same ? [['crit', 'any alert']] : [['warn', 'a warn'], ['crit', 'a crit']]) {
+        const t = r.told?.[sev] || {};
+        const via = [
+            ...(t.everyone ? ['everyone'] : []),
+            ...(t.routes || []).map((n) => `the route ${n}`),
+        ];
+        const to = [
+            (t.emails || []).length > 0 ? `email to ${t.emails.join(', ')}` : '',
+            (t.topics || []).length > 0 ? `ntfy topic${t.topics.length === 1 ? '' : 's'} ${t.topics.join(', ')}` : '',
+        ].filter(Boolean);
+        out.appendChild(factLine(label, `${via.join(' and ') || 'nobody'}: ${to.join('; ') || 'no address and no topic - nobody is told'}`));
+    }
+}
+
 // The repeat choice (slice 61): '' is a one-shot window from now; anything
 // else is the weekdays of a repeating one, opened at a local time in the
 // browser's own zone - the clock the operator is reading when they type it.
@@ -5260,9 +6405,10 @@ function renderHealth(h) {
     if (set.length === 0 && half.length === 0) {
         const d = document.createElement('div');
         d.className = 'cell-warn';
-        d.textContent = 'none set - alerts are raised and shown here, and nobody is told. Email needs ALERT_SMTP_HOST, '
-            + 'ALERT_SMTP_FROM and ALERT_SMTP_TO; ntfy needs ALERT_NTFY_SERVER and ALERT_NTFY_TOPIC; syslog needs '
-            + 'ALERT_SYSLOG_HOST - in /etc/rscanvas/rscanvas.env, then restart the service.';
+        d.textContent = 'none set - alerts are raised and shown here, and nobody is told. Email needs ALERT_SMTP_HOST '
+            + 'and ALERT_SMTP_FROM; ntfy needs ALERT_NTFY_SERVER; syslog needs ALERT_SYSLOG_HOST - in '
+            + '/etc/rscanvas/rscanvas.env, then restart the service. Who is told - the addresses and the topic - '
+            + 'goes in the same file (ALERT_SMTP_TO, ALERT_NTFY_TOPIC) or under Notifications on this page.';
         nh.appendChild(d);
     }
     for (const [ch, missing] of half) {
@@ -5271,7 +6417,9 @@ function renderHealth(h) {
         d.textContent = `${ch}: half set - ${missing.join(' and ')} not set, so it sends nothing`;
         nh.appendChild(d);
     }
-    for (const ch of set.filter((x) => !channels.some((c) => c.channel === x))) {
+    // A route's topic is recorded as "ntfy:<route name>": where only routes
+    // have topics, ntfy HAS sent, under their names, listed below.
+    for (const ch of set.filter((x) => !channels.some((c) => c.channel === x || c.channel.startsWith(`${x}:`)))) {
         const d = document.createElement('div');
         d.className = 'muted';
         d.textContent = `${ch}: set - nothing sent yet`;
@@ -5529,6 +6677,7 @@ async function showRecent() {
     const table = $('results');
     renderHints(null);
     $('export-row').classList.add('hidden');
+    hideLogBars();
     showSearchMessage('loading the most recent messages...', 'allquiet');
     const r = await api('/api/syslog/search?hours=24&limit=50&count=0');
     if (r.status === 401) { showLogin(); return; }
@@ -5546,7 +6695,293 @@ async function showRecent() {
         ? 'no messages in the last 24 hours - nothing has sent syslog or traps to this server, or it is not reaching it'
         : `the ${rows.length} most recent message(s) from the last 24 hours - search to narrow them or reach further back`,
         'allquiet');
+    if (rows.length === 0) return;
+    // THE DAY'S BARS, ASKED FOR AFTER THE LIST IS UP. The list above skipped
+    // the count so opening Logs is never slow; this second request is that
+    // count, by time, and it draws when it answers. One row is asked for
+    // because the count is all it is wanted for.
+    const b = await api(`/api/syslog/search?hours=24&limit=1&tzmin=${tzMinNow()}`);
+    if (searchedByUser || !b.ok) return;
+    // "Back" from a bar picked here returns to these 24 hours, whatever
+    // window the form was left on last time.
+    renderLogBars(b, 'the last 24 hours', { hours: '24', from: $('from').value, to: $('to').value });
 }
+
+/**
+ * HOW MUCH THIS DEVICE LOGS (2026-11-12; SLICE-LOG-RATE-PLAN.md step 2):
+ * the lines received from its address - the last five minutes as a number,
+ * the last 24 hours as the Logs page's own bars, so a bar clicked opens
+ * Logs on this sender at that time. The count is of lines RECEIVED, taken
+ * as they arrive, and it is what a level on a device's logging will judge.
+ * Asked again each time the page refreshes, but the bars are left alone
+ * while a pointer is on them.
+ */
+async function loadDeviceLogCount(name) {
+    if (!can('syslog.read')) { logCountShown = null; syncLogSection(); return; }
+    const r = await api(`/api/device/logs?name=${encodeURIComponent(name)}&tzmin=${tzMinNow()}`);
+    if (currentDevice !== name) return;
+    // A refusal is not "none": only an answer with no lines is.
+    if (!r.ok || !r.bars) { logCountShown = null; syncLogSection(); return; }
+    if (!(r.total > 0)) { logCountShown = false; syncLogSection(); return; }
+    $('device-logcount-sub').textContent = `${Number(r.windowLines).toLocaleString()} ${minutesWords(r.windowMin)}, `
+        + `${Number(r.total).toLocaleString()} in the last 24 hours`;
+    const was = logCountShown === true;
+    logCountShown = true;
+    syncLogSection();
+    if (was && $('device-logbars').matches(':hover')) return;
+    Charts.renderBars($('device-logbars'), {
+        bars: r.bars,
+        onPick: (fromMs, toMs) => openLogs(r.address, fromMs, toMs),
+    });
+    $('device-logcount-note').textContent = `received from ${r.address}, ${Charts.barWidthWords(r.bars.sec)} a bar `
+        + '- click a bar, or drag across several, for the lines of that time';
+}
+
+/** "in the last 5 minutes" - the log-rate rule's window, as the server runs it. */
+function minutesWords(m) {
+    const n = Math.max(1, Math.round(Number(m) || 5));
+    return n === 1 ? 'in the last minute' : `in the last ${n} minutes`;
+}
+
+/** "warn at 500, crit at 2,000" - a pair of levels in words; '' for none. */
+function logRateLevelWords(lv) {
+    if (!lv) return '';
+    return [lv.warn != null ? `warn at ${Number(lv.warn).toLocaleString()}` : '',
+        lv.crit != null ? `crit at ${Number(lv.crit).toLocaleString()}` : ''].filter((s) => s !== '').join(', ');
+}
+
+/** What governs the device on screen, as a sentence; '' when no rule of any
+ *  tier names it - the quiet norm says nothing. */
+function logRateSentence(lr) {
+    if (!lr) return '';
+    const everyone = logRateLevelWords(lr.fleet);
+    if (lr.muted) {
+        return lr.source === 'host override'
+            ? `log rate alert off for this device${everyone !== '' ? ` - every other device: ${everyone} lines ${minutesWords(lr.windowMin)}` : ''}`
+            : 'log rate alert off for every device';
+    }
+    const mine = logRateLevelWords(lr.levels);
+    if (mine === '') return '';
+    return `log rate alert: ${mine} lines ${minutesWords(lr.windowMin)} - `
+        + (lr.source === 'host override' ? 'set on this device'
+            : lr.source === 'kind override' ? 'set for every device' : 'the server\'s default');
+}
+
+/**
+ * The Log lines section shows for a device that logged in the last day, or
+ * one a log-rate level governs: its bars when there are lines, and the level
+ * in words when there is one. Two answers feed it (/api/device/logs and
+ * /api/device), in either order, so each calls this.
+ */
+function syncLogSection() {
+    const line = $('device-lograte-line');
+    const words = logRateSentence(lastLogRate);
+    line.textContent = words;
+    line.classList.toggle('hidden', words === '');
+    const some = logCountShown === true;
+    for (const id of ['device-logbars', 'device-logcount-note']) $(id).classList.toggle('hidden', !some);
+    // "None" is said only once the count has answered with none - not while
+    // it is still being asked for, and not to an account that may not see it.
+    if (!some) $('device-logcount-sub').textContent = logCountShown === false && words !== '' ? 'none in the last 24 hours' : '';
+    $('device-logcount').classList.toggle('hidden', !some && words === '');
+}
+
+// THE LOG RATE LEVEL for the device on screen (SLICE-LOG-RATE-PLAN.md step
+// 3): a level, where its neighbours in the settings are switches. Set for
+// this device or for every device - override rows like theirs, so the
+// Thresholds list shows them. The second button is whatever undoes the scope
+// chosen: remove this device's row, turn the fleet's level off for this
+// device, or remove the fleet's row.
+/** Something has been typed into the level inputs: a refresh leaves them be. */
+let logRateTyped = false;
+
+function logRateOffAction() {
+    const lr = lastLogRate;
+    if (lr === null) return null;
+    if ($('dev-lograte-scope').value === 'fleet') {
+        return lr.fleetRowId ? { text: 'Remove for every device', kind: 'remove-fleet' } : null;
+    }
+    if (lr.deviceRowId) {
+        return { text: lr.muted ? 'Back on for this device' : 'Remove this device\'s level', kind: 'remove-device' };
+    }
+    return lr.fleet ? { text: 'Off for this device', kind: 'mute-device' } : null;
+}
+
+function syncLogRateControl() {
+    const lr = lastLogRate;
+    const form = $('dev-lograte-form');
+    for (const el of form.querySelectorAll('input, select, button')) el.disabled = lr === null;
+    const explain = $('dev-lograte-explain');
+    explain.replaceChildren();
+    if (lr !== null) {
+        const more = document.createElement('span');
+        more.className = 'more-text';
+        more.textContent = 'Counted by the address the lines come from, syslog and traps together. No level, no alert.'
+            + ' It clears once the count is back under 80% of the level. Judged even while the device is down - a firewall'
+            + ' under attack may stop answering SNMP. A muted device raises nothing, and a maintenance window holds it.';
+        explain.append(`log lines ${minutesWords(lr.windowMin)}`, more);
+        enhanceExplainers(explain);
+    }
+    const off = $('dev-lograte-off');
+    const act = logRateOffAction();
+    off.classList.toggle('hidden', act === null);
+    off.textContent = act?.text ?? '';
+    // The inputs show the level at the scope chosen - this device's own
+    // answer, or the fleet's - unless someone has typed one. (Not "unless
+    // the form has focus": the button just clicked has it, and a level
+    // removed would stay in its box.)
+    if (!logRateTyped) {
+        const lv = lr === null ? null : $('dev-lograte-scope').value === 'fleet' ? lr.fleet : (lr.muted ? null : lr.levels);
+        $('dev-lograte-warn').value = lv?.warn != null ? String(lv.warn) : '';
+        $('dev-lograte-crit').value = lv?.crit != null ? String(lv.crit) : '';
+    }
+    syncLogSection();
+}
+
+// WHAT A LEVEL WOULD HAVE DONE over this device's own lines (the threshold
+// advisor, replaying the counts kept by the minute). The form is on every
+// device's page, so opening the page does not ask: touching the form does,
+// once for the device, and each level typed after that.
+let logRateAdvised = null;
+const askLogRate = adviceFor($('dev-lograte-advice'), () => (
+    currentDevice !== null && logRateAdvised === currentDevice && can('alertrule.read') ? {
+        device: currentDevice, kind: 'log-rate',
+        warn: levelTyped($('dev-lograte-warn')), crit: levelTyped($('dev-lograte-crit')),
+        wide: $('dev-lograte-scope').value === 'fleet' ? 'this device' : '',
+    } : null));
+/** The device on screen is not the one the advice was for: put it away. */
+function forgetLogRateAdvice() {
+    if (logRateAdvised === null) return;
+    logRateAdvised = null;
+    askLogRate(true);
+}
+$('dev-lograte-form').addEventListener('focusin', () => {
+    if (currentDevice === null || logRateAdvised === currentDevice) return;
+    logRateAdvised = currentDevice;
+    askLogRate(true);
+});
+
+for (const id of ['dev-lograte-warn', 'dev-lograte-crit']) {
+    $(id).addEventListener('input', () => { logRateTyped = true; logRateAdvised = currentDevice; askLogRate(false); });
+}
+$('dev-lograte-scope').addEventListener('change', () => { logRateTyped = false; syncLogRateControl(); if (logRateAdvised !== null) askLogRate(true); });
+
+$('dev-lograte-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    if (currentDevice === null || lastLogRate === null) return;
+    const level = (id) => ($(id).value.trim() === '' ? null : Number($(id).value));
+    const warn = level('dev-lograte-warn'), crit = level('dev-lograte-crit');
+    const msg = $('lograte-msg');
+    if (warn === null && crit === null) { msg.textContent = 'type a warn level, a crit level, or both'; return; }
+    const fleet = $('dev-lograte-scope').value === 'fleet';
+    if (fleet && !window.confirm(`Set this log rate level - ${logRateLevelWords({ warn, crit })} lines `
+        + `${minutesWords(lastLogRate.windowMin)} - for every device? A device given its own level keeps it.`)) return;
+    const r = await saveThreshold({ kind: 'log-rate', host: fleet ? null : currentDevice, code: null, warn, crit,
+        enabled: true, note: fleet ? 'log rate level for every device' : 'log rate level' });
+    if (r.status === 401) return;
+    msg.textContent = r.ok
+        ? `set ${fleet ? 'for every device without its own level' : 'for this device'} - live on the next scan`
+        : (r.detail || `refused (${r.status})`);
+    if (!r.ok) return;
+    logRateTyped = false;
+    if (lastThresholds !== null) { const d = await api('/api/thresholds'); if (d.ok) renderThresholds(d); }
+    await showDevice(currentDevice);
+});
+
+$('dev-lograte-off').addEventListener('click', async () => {
+    const act = logRateOffAction();
+    if (currentDevice === null || lastLogRate === null || act === null) return;
+    const lr = lastLogRate;
+    if (act.kind === 'remove-fleet' && !window.confirm(
+        'Remove the log rate level for every device? A device with its own level keeps it; the rest stop alerting on how much they log.')) return;
+    const r = act.kind === 'mute-device'
+        ? await saveThreshold({ kind: 'log-rate', host: currentDevice, code: null, warn: null, crit: null,
+            enabled: false, note: 'log rate alert off' })
+        : await api('/api/thresholds/delete', {
+            method: 'POST', headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ id: act.kind === 'remove-fleet' ? lr.fleetRowId : lr.deviceRowId }),
+        });
+    if (r.status === 401) { showLogin(); return; }
+    $('lograte-msg').textContent = r.ok
+        ? (act.kind === 'mute-device' ? 'off for this device - its lines are still counted and shown'
+            : act.kind === 'remove-fleet' ? 'removed for every device' : 'removed - what is set for every device applies, if anything')
+        : (r.detail || `refused (${r.status})`);
+    if (!r.ok) return;
+    logRateTyped = false;
+    if (lastThresholds !== null) { const d = await api('/api/thresholds'); if (d.ok) renderThresholds(d); }
+    await showDevice(currentDevice);
+});
+
+/** The browser's zone now, as minutes east of UTC: where the bars are cut. */
+function tzMinNow() {
+    return -new Date().getTimezoneOffset();
+}
+
+/**
+ * WHEN THE LINES CAME (2026-11-12, operator; SLICE-LOG-RATE-PLAN.md step 1):
+ * bars over the results, from the count the search already ran, so they sum
+ * to the total beside them. A click on one, or a drag across several,
+ * searches just that time; the windows left behind are kept so "back" is one
+ * click, not a retyped range.
+ */
+const barBack = [];
+
+/** Nothing of the last search's bars stays up while the next one runs. */
+function hideLogBars() {
+    $('log-bars').classList.add('hidden');
+    $('log-bars-row').classList.add('hidden');
+}
+
+function renderLogBars(r, span, home = null) {
+    const box = $('log-bars');
+    const bars = r.bars;
+    const any = bars && bars.counts.some((n) => n > 0);
+    box.classList.toggle('hidden', !any);
+    $('log-bars-back').classList.toggle('hidden', barBack.length === 0);
+    if (!any) {
+        box.replaceChildren();
+        // No bars is said, not left blank, when it was the count that failed.
+        $('log-bars-note').textContent = r.countRefused ? `no bars: ${r.countRefused}` : '';
+        $('log-bars-row').classList.toggle('hidden', !r.countRefused && barBack.length === 0);
+        return;
+    }
+    Charts.renderBars(box, {
+        bars,
+        onPick: (fromMs, toMs) => {
+            // To the minute, outward, as openLogs does: the inputs carry no
+            // seconds, and a bar's end is the first instant NOT in it. A
+            // pick that comes to the window already searched changes
+            // nothing - a bar of seconds inside a one-minute window.
+            const from = localInput(fromMs);
+            const to = localInput(toMs + 59_999);
+            if ($('hours').value === 'custom' && $('from').value === from && $('to').value === to) return;
+            barBack.push(home ?? { hours: $('hours').value, from: $('from').value, to: $('to').value });
+            $('hours').value = 'custom';
+            $('from').value = from;
+            $('to').value = to;
+            $('custom-window').classList.remove('hidden');
+            runSearch();
+        },
+    });
+    // What a pick does, said only where it can do it: a bar under a minute
+    // wide searches the minute it falls in, and a window of one minute has
+    // nowhere narrower to go.
+    const how = bars.toMs - bars.fromMs <= 60_000 ? ''
+        : bars.sec >= 60 ? ' - click a bar, or drag across several, to search just that time'
+            : ' - click a bar, or drag across several, to search the minutes they fall in';
+    $('log-bars-note').textContent = `messages over ${span}, ${Charts.barWidthWords(bars.sec)} a bar${how}`;
+    $('log-bars-row').classList.remove('hidden');
+}
+
+$('log-bars-back').addEventListener('click', () => {
+    const w = barBack.pop();
+    if (!w) return;
+    $('hours').value = w.hours;
+    $('from').value = w.from;
+    $('to').value = w.to;
+    $('custom-window').classList.toggle('hidden', w.hours !== 'custom');
+    runSearch();
+});
 
 async function runSearch(ev) {
     if (ev) ev.preventDefault();
@@ -5555,6 +6990,11 @@ async function runSearch(ev) {
     const table = $('results');
     renderHints(null);
     $('export-row').classList.add('hidden');
+    // A search typed and sent is a new line of inquiry: the windows the bars
+    // had been narrowed from belong to the last one. (A bar picked, "back",
+    // and a link from an alert all search without an event.)
+    if (ev) barBack.length = 0;
+    hideLogBars();
 
     const win = windowParams();
     if (win.error) {
@@ -5566,7 +7006,7 @@ async function runSearch(ev) {
     showSearchMessage('searching...', 'allquiet');
 
     const fields = fieldParams();
-    const params = new URLSearchParams({ ...win, ...fields, limit: '200' });
+    const params = new URLSearchParams({ ...win, ...fields, limit: '200', tzmin: String(tzMinNow()) });
     if (q !== '') params.set('q', q);
     // Export gets the SAME filters, which is the point of building one object:
     // an export must never be able to express a query the search rules would
@@ -5591,15 +7031,20 @@ async function runSearch(ev) {
 
     const took = Math.round((r.timing?.execMs ?? 0) + (r.timing?.waitMs ?? 0));
     const span = $('hours').value === 'custom' ? 'that window' : `the last ${$('hours').value}h`;
+    renderLogBars(r, span);
     if (r.returned === 0) {
         showSearchMessage(`no messages matched in ${span} (${took}ms)`, 'allquiet');
     } else {
         // COUNT BEFORE FETCH made visible: the total is what says whether the
         // 200 rows on screen are the answer or the first page of it, and it
         // is the number that decides whether an export is worth starting.
+        // A count that failed says so: with no total, "200 messages" read
+        // as all there were.
         const of = r.total !== null && Number(r.total) > r.returned
             ? ` of ${Number(r.total).toLocaleString()}` : '';
-        showSearchMessage(`${r.returned}${of} message(s), ${took}ms`, 'allquiet');
+        showSearchMessage(r.total === null && r.countRefused
+            ? `${r.returned} message(s) shown, ${took}ms - ${r.countRefused}, so there may be more`
+            : `${r.returned}${of} message(s), ${took}ms`, 'allquiet');
         // Offered only to a role that may export (syslog.export): a viewer
         // was shown the button and refused on click.
         $('export-row').classList.toggle('hidden', !can('syslog.export'));
@@ -5632,6 +7077,7 @@ function localInput(ms) {
  * on the newest messages until someone has searched, and this is a search.
  */
 function openLogs(address, fromMs = null, toMs = null) {
+    barBack.length = 0;
     $('q').value = '';
     for (const [id] of FIELDS) $(id).value = '';
     $('f-ip').value = address;
@@ -7165,6 +8611,89 @@ function availRange() {
     return periodRange('avail-period', 'avail-from', 'avail-to');
 }
 
+// --- the hardware report (slice 78) ---------------------------------------------------
+//
+// What every device is, as known now: no period, one filter box, and a CSV
+// for the roles that may take it (data-can on the link). The server filters,
+// so the CSV is the rows on the page.
+function hwQuery(format) {
+    const q = new URLSearchParams();
+    const f = $('hw-filter').value.trim();
+    if (f !== '') q.set('q', f);
+    if (format) q.set('format', format);
+    return q.toString();
+}
+function syncHwControls() {
+    const link = $('hw-csv');
+    link.href = `/api/report/hardware?${hwQuery('csv')}`;
+    link.download = `rscanvas-hardware-${new Date().toISOString().slice(0, 10)}.csv`;
+}
+$('hw-filter').addEventListener('input', syncHwControls);
+$('hw-filter').addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); $('hw-run').click(); } });
+syncHwControls();
+
+/** A cell for a value that may be typed: the value, "(typed)" after it, and the agent's own on hover. */
+function hwValueCell(value, source, agent, fallback, fallbackTip) {
+    const c = cell(value ?? '');
+    if (value === null || value === undefined) {
+        // A host names a processor and no model: shown quietly, as the
+        // Devices page's hardware column does, never as if it were one.
+        if (fallback) { c.textContent = fallback; c.className = 'muted'; c.title = fallbackTip; }
+        return c;
+    }
+    if (source === 'typed') {
+        const t = document.createElement('span');
+        t.className = 'muted small';
+        t.textContent = ' (typed)';
+        c.appendChild(t);
+        c.title = typedTip(value, agent);
+    }
+    return c;
+}
+
+$('hw-run').addEventListener('click', async () => {
+    const msg = $('hw-msg');
+    msg.textContent = 'running...';
+    const q = hwQuery(null);
+    const r = await api(`/api/report/hardware${q === '' ? '' : `?${q}`}`);
+    if (r.status === 401) { showLogin(); return; }
+    if (!r.ok) { msg.textContent = r.detail || `refused (${r.status})`; return; }
+    const head = $('hw-table').querySelector('thead tr');
+    head.replaceChildren();
+    for (const label of ['device', 'location', 'application', 'model', 'serial', 'OS', 'boot firmware', 'address', 'identity changed']) {
+        const th = document.createElement('th');
+        th.textContent = label;
+        head.appendChild(th);
+    }
+    const tbody = $('hw-table').querySelector('tbody');
+    tbody.replaceChildren();
+    for (const l of r.lines || []) {
+        const fw = cell(l.firmware ? (l.firmwareOffered ? `${l.firmware} - RouterOS offers ${l.firmwareOffered}` : l.firmware) : '');
+        if (l.firmwareOffered) fw.classList.add('warn-text');
+        const changed = cell(l.changedAt
+            ? `${new Date(l.changedAt).toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })} ${CHANGE_WORDS[l.changedField] || l.changedField || ''}`.trim()
+            : '');
+        if (l.changedAt) changed.title = `the agent's ${CHANGE_WORDS[l.changedField] || 'identity'} last changed ${new Date(l.changedAt).toLocaleString()} - its timeline has what it was`;
+        const name = cell(l.name);
+        if (l.polled === 'off') { name.classList.add('muted'); name.title = 'turned off: not watched, and nothing is read from it'; }
+        else if (l.polled === 'ping') name.title = 'pinged only: no agent to read a model or a serial from';
+        const tr = rowEl([
+            name, cell(l.location ?? ''), cell(l.application ?? ''),
+            hwValueCell(l.model, l.modelSource, l.modelAgent, l.processor, 'the processor - the agent names no device model'),
+            hwValueCell(l.serial, l.serialSource, l.serialAgent, null, ''),
+            clipCell(l.os ?? '', ''), fw, cell(l.host), changed,
+        ]);
+        tr.className = 'clickable';
+        tr.addEventListener('click', () => { showSection('devices'); showDevice(l.name); });
+        tbody.appendChild(tr);
+    }
+    const n = (r.lines || []).length;
+    $('hw-table').classList.toggle('hidden', n === 0);
+    $('hw-totals').textContent = n === 0 ? '' : r.words;
+    msg.textContent = n === 0 ? (r.q ? `no device matches "${r.q}"` : 'no device')
+        : r.q ? `${n} of ${r.of} devices match "${r.q}"` : '';
+});
+
 function availQuery(format) {
     const range = availRange();
     if (range === null) return null;
@@ -7270,6 +8799,146 @@ $('avail-run').addEventListener('click', async () => {
                     ? `; left out as transient (off is their state): ${r.transient.join(', ')}` : '');
 });
 syncAvailControls();
+
+// --- the alerts report (IDEAS-2026-10-15 item 5's companion; IDEAS-2026-11-12) ---
+//
+// Every alert raised in the period, by alert, device or kind, noisiest
+// first, from /api/report/alerts (src/reports/alerts.ts holds the arithmetic
+// and says what sent, held and the same time of day mean).
+
+function alrepRange() {
+    return periodRange('alrep-period', 'alrep-from', 'alrep-to');
+}
+
+function alrepQuery(format) {
+    const range = alrepRange();
+    if (range === null) return null;
+    const q = new URLSearchParams({
+        group: $('alrep-group').value, from: range[0], to: range[1],
+        tz: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+    });
+    if (format) q.set('format', format);
+    return q.toString();
+}
+
+function syncAlrepControls() {
+    const custom = $('alrep-period').value === 'custom';
+    $('alrep-from').classList.toggle('hidden', !custom);
+    $('alrep-to').classList.toggle('hidden', !custom);
+    const q = alrepQuery('csv');
+    const link = $('alrep-csv');
+    link.classList.toggle('hidden', q === null);
+    if (q !== null) {
+        link.href = `/api/report/alerts?${q}`;
+        const range = alrepRange();
+        link.download = `rscanvas-alerts-${$('alrep-group').value}-${range[0]}-to-${range[1]}.csv`;
+    }
+}
+for (const id of ['alrep-group', 'alrep-period', 'alrep-from', 'alrep-to']) {
+    $(id).addEventListener('change', syncAlrepControls);
+}
+
+/** A count; blank for none, so a quiet column stays quiet. */
+function countOrBlank(n) {
+    return n > 0 ? n.toLocaleString() : '';
+}
+
+/** The period in a sentence: what raised, and where each raise went. */
+function alrepTotalsLine(t) {
+    if (!t || !(t.raised > 0)) return '';
+    const s = (n, one, many) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+    const parts = [
+        `${s(t.raised, 'alert raised', 'alerts raised')} (${s(t.alerts, 'alert', 'different alerts')} on ${s(t.devices, 'device', 'devices')})`,
+        `${t.sent.toLocaleString()} sent`,
+        `${t.held.toLocaleString()} held by a maintenance window`,
+    ];
+    if (t.neither > 0) parts.push(`${t.neither.toLocaleString()} not sent for another reason`);
+    parts.push(`${s(t.messages, 'message', 'messages')} delivered${t.failed > 0 ? `, ${t.failed.toLocaleString()} failed` : ''}`);
+    return parts.join('; ');
+}
+
+$('alrep-run').addEventListener('click', async () => {
+    const q = alrepQuery(null);
+    const msg = $('alrep-msg');
+    if (q === null) { msg.textContent = 'choose both dates'; return; }
+    msg.textContent = 'running...';
+    const r = await api(`/api/report/alerts?${q}`);
+    if (r.status === 401) { showLogin(); return; }
+    if (!r.ok) { msg.textContent = r.detail || `refused (${r.status})`; return; }
+    const byAlert = r.group === 'alert';
+    const head = $('alrep-table').querySelector('thead tr');
+    head.replaceChildren();
+    const cols = [
+        ...(byAlert ? [['alert', false], ['kind', false]] : [[r.group, false], ['alerts', true]]),
+        ['raised', true], ['sent', true], ['held', true], ['messages', true],
+        ['to clear', true], ['longest', true], ['days', true], ['same time', false],
+    ];
+    for (const [label, isNum] of cols) {
+        const th = document.createElement('th');
+        th.textContent = label;
+        if (isNum) th.className = 'num';
+        head.appendChild(th);
+    }
+    const tbody = $('alrep-table').querySelector('tbody');
+    tbody.replaceChildren();
+    for (const l of r.lines || []) {
+        const sent = cell(countOrBlank(l.sent), 'num');
+        if (l.neither > 0) {
+            // Said on the cell it qualifies: these raised, were not sent,
+            // and no window on record explains it.
+            sent.title = `${l.neither} more raised and ${l.neither === 1 ? 'was' : 'were'} not sent for another reason - `
+                + 'nobody to tell (no channel set, or no route named anyone), '
+                + 'a notify policy, a group alert, a channel that refused, still open, '
+                + 'or (for an alert from before held was recorded) a window removed since';
+            sent.textContent = `${countOrBlank(l.sent) || '0'} (+${l.neither})`;
+        }
+        const messages = cell(countOrBlank(l.messages), 'num');
+        if (l.failed > 0) {
+            messages.title = `${l.failed} more attempt(s) failed`;
+            messages.classList.add('cell-warn');
+        }
+        const raised = cell(l.raised.toLocaleString(), 'num');
+        if (l.crit > 0 || l.open > 0) {
+            raised.title = [l.crit > 0 ? `${l.crit} reached critical` : '', l.open > 0 ? `${l.open} still open` : '']
+                .filter((x) => x !== '').join(', ');
+        }
+        const same = cell(l.sameTime ? `near ${l.sameTime.at} on ${l.sameTime.days} night${l.sameTime.days === 1 ? '' : 's'}` : '');
+        if (l.sameTime && l.sameTime.often) {
+            same.classList.add('cell-warn');
+            same.title = l.held >= l.sameTime.days
+                ? 'it keeps this time of day, and a maintenance window is holding it'
+                : 'it keeps this time of day - a repeating maintenance window would hold it. Open it: '
+                    + 'its page offers one, filled in, once it has kept its time on five of the last seven nights';
+        }
+        const cells = [
+            ...(byAlert ? [cell(l.name), cell(l.kind ?? '')] : [cell(l.name), cell(String(l.alerts), 'num')]),
+            raised, sent,
+            cell(countOrBlank(l.held), 'num'),
+            messages,
+            cell(l.medianS === null ? '' : fmtDown(l.medianS) || '0s', 'num'),
+            cell(l.longestS === null ? '' : fmtDown(l.longestS) || '0s', 'num'),
+            cell(String(l.days), 'num'),
+            same,
+        ];
+        const tr = rowEl(cells);
+        if (byAlert && l.lastId) {
+            tr.className = 'clickable';
+            tr.title = 'open the last time it raised';
+            tr.addEventListener('click', () => { showSection('alerts'); showAlert(l.lastId); });
+        } else if (r.group === 'device' && l.name !== '(no device)') {
+            tr.className = 'clickable';
+            tr.title = 'open this device';
+            tr.addEventListener('click', () => { showSection('devices'); showDevice(l.name); });
+        }
+        tbody.appendChild(tr);
+    }
+    const n = (r.lines || []).length;
+    $('alrep-table').classList.toggle('hidden', n === 0);
+    $('alrep-totals').textContent = alrepTotalsLine(r.totals);
+    msg.textContent = n === 0 ? 'no alert raised in this period'
+        : `${r.from} to ${r.to} (${r.tz}) - ${n} ${byAlert ? 'alert' : r.group}${n === 1 ? '' : 's'}, noisiest first`;
+});
+syncAlrepControls();
 
 function fillReportDevices() {
     const dl = $('report-devices');
@@ -7680,6 +9349,7 @@ function renderBoards(boards, gridFields, gridDefaults, manual) {
         viewBtn.textContent = 'View';
         viewBtn.title = 'Open this board as a wall in a new tab, signed in as you - no token needed';
         viewBtn.addEventListener('click', () => {
+            // DOM-SINK-OK: a fixed page of this site with the board's id encoded - nothing here can choose a scheme or a host
             window.open(`wall.html?board=${encodeURIComponent(b.id)}`, '_blank', 'noopener');
         });
         actCell.appendChild(viewBtn);
@@ -8312,7 +9982,7 @@ function renderThresholds(data) {
         // Operators read this table; removing an override is alertrule.write.
         if (!can('alertrule.write')) del.classList.add('hidden');
         const tr = rowEl([
-            cell(thScopeLabel(o)), cell(o.kind),
+            cell(thScopeLabel(o)), cell(o.kind === IF_SHARE_KIND ? 'if-discards: least share of traffic (%)' : o.kind),
             // A code is a key, not an answer. Eleven mem mutes listed as
             // bare codes left "is fw-edge muted?" unanswerable from the page
             // that knew (2026-08-27) - so code rows now name their sensor,
@@ -8371,6 +10041,76 @@ async function deleteThreshold(id, o) {
     if (r.status === 401) { showLogin(); return; }
     const msg = $('th-msg'); msg.textContent = r.detail || `(${r.status})`; msg.classList.remove('hidden');
     const d = await api('/api/thresholds'); if (d.ok) renderThresholds(d);
+}
+
+// --- the threshold advisor (src/alerts/advisor.ts) ----------------------------
+//
+// Under a threshold form: where this sensor's or port's reading has been over
+// the raw history kept, the level beyond which nothing would have alerted,
+// and what the levels in the boxes would have done - the server replays them
+// through the alert machine itself. It answers; it sets nothing. The lines
+// are the server's, with each time written here in this browser's zone.
+
+/** The server's lines as paragraphs of `el`, and anything to add after them. */
+function renderAdvice(el, lines, notes) {
+    el.replaceChildren();
+    for (const line of lines) {
+        const p = document.createElement('div');
+        p.textContent = line.map((seg) => (typeof seg === 'string' ? seg : fmtWhen(Number(seg.t) * 1000))).join('');
+        el.appendChild(p);
+    }
+    for (const note of notes) {
+        const p = document.createElement('div');
+        p.textContent = note;
+        el.appendChild(p);
+    }
+}
+
+/**
+ * Tie a form to the advisor. `target()` says what the form is asking about
+ * now - { code, kind, warn, crit, wide }, or { device, ... } for the log
+ * rate, which is a device's rule - or null when it is nothing the
+ * advisor answers for, and the block hides. Returns ask(soon): at once when
+ * the form opens or its rule changes, a moment after a keystroke otherwise.
+ * An answer that arrives after a newer ask, or after the form has gone, is
+ * dropped.
+ */
+function adviceFor(el, target) {
+    let seq = 0;
+    let timer = null;
+    const run = async () => {
+        const t = target();
+        const my = ++seq;
+        if (t === null) { el.replaceChildren(); el.classList.add('hidden'); return; }
+        el.classList.remove('hidden');
+        if (el.childElementCount === 0) el.textContent = 'reading its history...';
+        const q = new URLSearchParams({ kind: t.kind });
+        if (t.code) q.set('code', t.code);
+        if (t.device) q.set('device', t.device);
+        if (t.warn !== null) q.set('warn', String(t.warn));
+        if (t.crit !== null) q.set('crit', String(t.crit));
+        const r = await api(`/api/thresholds/history?${q}`);
+        if (my !== seq || !el.isConnected) return;
+        if (r.status === 401) { showLogin(); return; }
+        // A rule the advisor has no answer for (a yes/no state, say) hides
+        // the block; anything else that went wrong is said.
+        if (r.status === 400 || r.status === 403) { el.replaceChildren(); el.classList.add('hidden'); return; }
+        if (!r.ok) { el.textContent = r.detail || `its history could not be read (${r.status})`; return; }
+        const notes = [];
+        if (r.capped) notes.push('Its history is longer than is read here: the newest part was used.');
+        if (t.wide) notes.push(`That is ${t.wide}'s own history. At the wider scope chosen, every other one is judged by these levels against its own.`);
+        renderAdvice(el, r.lines || [], notes);
+    };
+    return (soon) => {
+        clearTimeout(timer);
+        if (soon) run(); else timer = setTimeout(run, 400);
+    };
+}
+
+/** A level box's content as the advisor takes it: a number, or none. */
+function levelTyped(input) {
+    const v = input.value.trim();
+    return v === '' || !Number.isFinite(Number(v)) ? null : Number(v);
 }
 
 /**
@@ -8435,8 +10175,19 @@ function thresholdControl(s, dev) {
         };
         f.addEventListener('submit', async (e) => { e.preventDefault(); done(await saveThreshold(body(true))); });
         mute.addEventListener('click', async () => { done(await saveThreshold(body(false))); });
-        f.append(scope, warn, crit, note, save, mute, msg);
+        // What these levels would have done over this sensor's history
+        // (the advisor, above). Not for a yes/no state: an alarm has no level.
+        const advice = document.createElement('div');
+        advice.className = 'th-advice muted';
+        const ask = adviceFor(advice, () => (s.kind === 'state' ? null : {
+            code: s.code, kind: engineKind(s.kind), warn: levelTyped(warn), crit: levelTyped(crit),
+            wide: scope.value === 'code' ? '' : 'this sensor',
+        }));
+        for (const el of [warn, crit]) el.addEventListener('input', () => ask(false));
+        scope.addEventListener('change', () => ask(true));
+        f.append(scope, warn, crit, note, save, mute, msg, advice);
         card.appendChild(f);
+        ask(true);
         warn.focus();
     });
     return btn;
@@ -8449,7 +10200,81 @@ function thresholdControl(s, dev) {
 // that returns one. Rotation is a password field that goes one way.
 let lastCredentials = null;
 
+/** The profile whose "re-enter secret" row is open, by name. */
+let secretOpenFor = null;
+
+/**
+ * THE ROW A SECRET IS RE-ENTERED IN (2026-11-28, an outside review). This was
+ * a browser prompt that asked for "the new community" on every profile and
+ * sent what it got as a community: on an SNMPv3 profile the server stored
+ * it, changed neither passphrase, and the page said the secret had been
+ * re-entered. And a prompt shows what is typed, where the form below this
+ * table does not. So: a row under the profile, asking for what THAT profile
+ * has - a community, or the auth passphrase and (at authPriv) the privacy
+ * passphrase, either left empty to keep it - in password boxes. The server
+ * refuses anything else in words, and its answer is what is shown: it says
+ * what re-entering in place risks, which the page used to replace with a
+ * line of its own.
+ */
+function secretRow(p) {
+    const tr = document.createElement('tr');
+    tr.className = 'secret-row';
+    const td = document.createElement('td');
+    td.colSpan = $('credentials').tHead.rows[0].cells.length;
+    const form = document.createElement('form');
+    form.className = 'row';
+    const box = (placeholder) => {
+        const i = document.createElement('input');
+        i.type = 'password'; i.autocomplete = 'off'; i.placeholder = placeholder;
+        return i;
+    };
+    const v3 = p.version === '3';
+    const community = v3 ? null : box('new community (read-only)');
+    const auth = v3 ? box('new auth passphrase') : null;
+    const priv = v3 && p.v3Level === 'authPriv' ? box('new privacy passphrase') : null;
+    const fields = [community, auth, priv].filter((i) => i !== null);
+    const save = document.createElement('button');
+    save.type = 'submit'; save.textContent = 'save';
+    const cancel = document.createElement('button');
+    cancel.type = 'button'; cancel.textContent = 'cancel';
+    cancel.addEventListener('click', () => { secretOpenFor = null; renderCredentials(lastCredentials); });
+    const hint = document.createElement('span');
+    hint.className = 'muted small';
+    hint.textContent = fields.length > 1 ? 'leave one empty to keep it. Encrypted before it is stored, never shown again.'
+        : 'Encrypted before it is stored, never shown again.';
+    form.append(...fields, save, cancel, hint);
+    form.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const body = { name: p.name };
+        if (community !== null && community.value !== '') body.community = community.value;
+        if (auth !== null && auth.value !== '') body.v3AuthKey = auth.value;
+        if (priv !== null && priv.value !== '') body.v3PrivKey = priv.value;
+        if (Object.keys(body).length === 1) { $('new-cred-msg').textContent = 'nothing typed - nothing changed'; return; }
+        const r = await api('/api/credentials/secret', {
+            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+        });
+        if (r.status === 401) { showLogin(); return; }
+        // The server's own words either way: a refusal, or what re-entering
+        // in place risks while the device's secret and this one differ.
+        $('new-cred-msg').textContent = r.ok
+            ? `re-entered for ${p.name}: ${r.detail || 'devices pick it up within 30s'}`
+            : (r.detail || `refused (${r.status})`);
+        // Refused: the row stays as it is, with what was typed.
+        if (!r.ok) return;
+        secretOpenFor = null;
+        document.activeElement?.blur();
+        const d = await api('/api/credentials');
+        if (d.ok) renderCredentials(d);
+    });
+    td.appendChild(form);
+    tr.appendChild(td);
+    return tr;
+}
+
 function renderCredentials(data) {
+    // What is being typed is not replaced by a redraw.
+    const typing = $('credentials').querySelector('.secret-row');
+    if (typing !== null && typing.contains(document.activeElement) && data !== lastCredentials) { lastCredentials = data; return; }
     lastCredentials = data;
     const tbody = $('credentials').querySelector('tbody');
     tbody.replaceChildren();
@@ -8481,7 +10306,11 @@ function renderCredentials(data) {
         const actions = document.createElement('td');
         const rot = document.createElement('button');
         rot.type = 'button'; rot.textContent = 're-enter secret';
-        rot.addEventListener('click', () => rotateCredential(p.name));
+        // A noAuthNoPriv profile has a user name and nothing secret.
+        const noSecret = p.version === '3' && p.v3Level === 'noAuthNoPriv';
+        rot.disabled = noSecret;
+        if (noSecret) rot.title = 'a noAuthNoPriv profile has no secret to re-enter';
+        rot.addEventListener('click', () => { secretOpenFor = secretOpenFor === p.name ? null : p.name; renderCredentials(lastCredentials); });
         const del = document.createElement('button');
         del.type = 'button'; del.textContent = 'delete';
         del.addEventListener('click', () => deleteCredential(p.name, p.devices));
@@ -8494,6 +10323,7 @@ function renderCredentials(data) {
         tr.replaceChild(sc, tr.children[2]);
         tr.replaceChild(actions, tr.children[5]);
         tbody.appendChild(tr);
+        if (secretOpenFor === p.name && !noSecret) tbody.appendChild(secretRow(p));
     }
     // Env-named references, listed so an operator can see both kinds in one
     // place and so the picker on the add form has one source of truth.
@@ -8595,18 +10425,6 @@ $('new-cred-form').addEventListener('submit', async (e) => {
     }
 });
 
-async function rotateCredential(name) {
-    const community = window.prompt(`New community for "${name}" (read-only, please). It is encrypted before it is stored and never shown again.`);
-    if (community === null || community === '') return;
-    const r = await api('/api/credentials/secret', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ name, community }),
-    });
-    if (r.status === 401) { showLogin(); return; }
-    $('new-cred-msg').textContent = r.ok ? `re-entered the secret for ${name} - devices pick it up within 30s` : (r.detail || `refused (${r.status})`);
-    const d = await api('/api/credentials'); if (d.ok) renderCredentials(d);
-}
-
 async function deleteCredential(name, devices) {
     // The consequence NAMED before the click, not after. Deleting is how a
     // credential is revoked, so it is never blocked - but the operator should
@@ -8648,6 +10466,9 @@ async function refreshSystem() {
     if (audit?.ok) renderAudit(audit.entries || []);
     if (creds?.ok) renderCredentials(creds);
     if (ths?.ok) renderThresholds(ths);
+    // Who is told (notify.read, admins): its own read, not awaited with the
+    // rest - a slow relay check must not hold the page.
+    loadNotify().catch(() => {});
     if (!can('board.write')) return;
     const boards = await api('/api/boards');
     if (boards.ok) renderBoards(boards.boards || [], boards.gridFields, boards.gridDefaults, boards.manualLayout);
@@ -8771,6 +10592,11 @@ async function refreshRound(opts) {
         // The timeline rides the refresh at its own pace - once a minute,
         // not every ten seconds (loadTimeline holds the throttle).
         loadTimeline().catch(() => {});
+        // Its log lines ride every refresh. Until step 3 they were asked for
+        // only when the page was opened, so the five-minute number sat
+        // still while the page around it moved - and it is the number a
+        // log-rate level is judged against (found on the lab, 2026-11-13).
+        loadDeviceLogCount(name).catch(() => {});
     }
     // The same for an open alert - and it matters more here, because the
     // whole point of the counters is watching them move. An alert bouncing
@@ -8778,8 +10604,8 @@ async function refreshRound(opts) {
     // number, and only if it is being refetched.
     if (currentAlert !== null) {
         const id = currentAlert;
-        const a = await api(`/api/alert?id=${encodeURIComponent(id)}`);
-        if (a.ok && gen === refreshGen && currentAlert === id) renderAlertDetail(a.alert, a.history || []);
+        const a = await api(alertUrl(id));
+        if (a.ok && gen === refreshGen && currentAlert === id) renderAlertDetail(a.alert, a.history || [], a.pattern ?? null);
     }
     if (gen !== refreshGen) return;
     // Health answers on 503 too - an unhealthy report IS the content, and
@@ -8822,6 +10648,7 @@ window.addEventListener('hashchange', () => {
 });
 
 async function showApp(me) {
+    appShown = true;
     restoreWindow();
     $('login').classList.add('hidden');
     $('app').classList.remove('hidden');
@@ -8876,7 +10703,36 @@ document.addEventListener('visibilitychange', () => {
     if (!document.hidden && !$('app').classList.contains('hidden')) refresh();
 });
 
+/** Whether this load of the page has shown the app to a signed-in user. */
+let appShown = false;
+
+/**
+ * SIGNED OUT MEANS A NEW PAGE (2026-11-28, an outside review). This hid the
+ * app and showed the form, and that was all: the tables behind the form
+ * still held the last user's data, a display link minted a minute earlier
+ * was still on the page, timers went on asking, and every remembered
+ * selection waited for whoever signed in next on that screen - a wall
+ * station is exactly where that happens. Clearing each of those by name is
+ * a list that the next feature forgets to join. Reloading the page forgets
+ * all of it at once, so that is what a sign-out and an expired session do.
+ *
+ * Not at the first paint: with no session the page has shown nothing, and a
+ * reload would only repeat itself. And not twice within a few seconds, in
+ * case something upstream answers 401 to a page it has just let in.
+ */
+function leaveByReload() {
+    if (!appShown) return false;
+    try {
+        const last = Number(sessionStorage.getItem('rsc-left') ?? 0);
+        if (Date.now() - last < 5000) return false;
+        sessionStorage.setItem('rsc-left', String(Date.now()));
+    } catch { /* storage refused: reload all the same */ }
+    location.reload();
+    return true;
+}
+
 function showLogin() {
+    if (leaveByReload()) return;
     clearInterval(timer);
     $('app').classList.add('hidden');
     $('logout').classList.add('hidden');
@@ -8917,6 +10773,11 @@ window.Themes.wirePicker($('theme-select'));
 
 // Session first: a reload with a live cookie must not bounce through login.
 api('/api/me').then((me) => {
-    if (me.ok && me.user) showApp(me.user);
-    else showLogin();
+    if (me.ok && me.user) { showApp(me.user); return; }
+    showLogin();
+    // Not "you are signed out": the page could not ask. Said on the form,
+    // where it used to be a blank page.
+    if (me.status === 0 || me.status >= 500 || (!me.ok && me.status !== 401)) {
+        $('login-error').textContent = `${me.detail || `the server answered ${me.status}`} - reload this page when it is back`;
+    }
 });

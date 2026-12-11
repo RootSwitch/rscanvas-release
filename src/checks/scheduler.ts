@@ -20,8 +20,20 @@
 //
 // SKIP, NEVER OVERLAP: a check still running when it comes due again is
 // skipped and counted, never started twice.
+//
+// THE CONFIRMING RUN (2026-11-22; model.ts CONFIRM_KINDS says why): when a
+// web or TCP check's run fails and the run before it had not, one more run
+// is due soon after - off the grid, which stays where it is. One, not one
+// per failure: a check that stays down runs on its grid like any other, and
+// only the first failure after a run that did not fail asks for a second
+// opinion. It goes through the same spaced start as every run, so the
+// outstanding bound above is untouched. What the run before said is kept in
+// memory only: after a restart a check that is already down gets one
+// confirming run it did not need, and nothing else.
 
-import { firstDueMs, nextDueMs, scheduleOffsetMs, type CheckDef, type CheckKind } from './model.ts';
+import {
+    CONFIRM_KINDS, confirmDelayMs, firstDueMs, nextDueMs, scheduleOffsetMs, type CheckDef, type CheckKind,
+} from './model.ts';
 
 export interface ScheduledCheck {
     id: string;
@@ -42,6 +54,10 @@ interface Slot {
     intervalMs: number;
     dueMs: number;
     inFlight: boolean;
+    /** The last recorded run failed (a down outcome). Memory only. */
+    lastDown: boolean;
+    /** When the confirming run is due, or null when none is owed. */
+    confirmAtMs: number | null;
 }
 
 export class CheckScheduler {
@@ -50,6 +66,8 @@ export class CheckScheduler {
     /** Starts skipped because the previous run of the same check was still going. */
     skippedInFlight = 0;
     started = 0;
+    /** Confirming runs started (they are counted in `started` too). */
+    confirms = 0;
 
     private readonly spacingMs: number;
     private readonly now: () => number;
@@ -81,6 +99,10 @@ export class CheckScheduler {
                 check: c, offsetMs, intervalMs,
                 dueMs: firstDueMs(now, intervalMs, offsetMs),
                 inFlight: prev?.inFlight ?? false,
+                // A changed interval is a new schedule; what the last run
+                // said is still what it said.
+                lastDown: prev?.lastDown ?? false,
+                confirmAtMs: null,
             });
         }
         this.slots = next;
@@ -101,22 +123,47 @@ export class CheckScheduler {
      */
     tick(): void {
         const now = this.now();
-        const due = [...this.slots.values()].filter((s) => s.dueMs <= now).sort((a, b) => a.dueMs - b.dueMs);
+        const when = (s: Slot): number => Math.min(s.dueMs, s.confirmAtMs ?? Infinity);
+        const due = [...this.slots.values()].filter((s) => when(s) <= now).sort((a, b) => when(a) - when(b));
         for (const s of due) {
-            const was = s.dueMs;
-            s.dueMs = nextDueMs(was, now, s.intervalMs, s.offsetMs);
-            if (s.inFlight) { this.skippedInFlight++; continue; }
+            const onGrid = s.dueMs <= now;
+            const confirming = s.confirmAtMs !== null && s.confirmAtMs <= now;
+            // The grid moves only for a run that was due on it: a confirming
+            // run is extra, and the next grid point stays where it was.
+            if (onGrid) s.dueMs = nextDueMs(s.dueMs, now, s.intervalMs, s.offsetMs);
+            // Either way the second opinion is being taken now, or (a run
+            // still going) will be by the run that is: nothing stays owed.
+            s.confirmAtMs = null;
+            if (s.inFlight) { if (onGrid) this.skippedInFlight++; continue; }
             s.inFlight = true;
             const at = Math.max(now, this.lastStartMs + this.spacingMs);
             this.lastStartMs = at;
             this.started++;
+            if (confirming && !onGrid) this.confirms++;
             this.start(s.check, at);
         }
     }
 
-    /** A run ended. A check removed while it ran is simply gone. */
-    finished(code: string): void {
+    /**
+     * A run ended. A check removed while it ran is simply gone.
+     *
+     * `outcome` is what a RECORDED run said - failed or not. Absent when
+     * nothing was recorded (a run cut short on this box, a throughput test
+     * outside its hours, the prober's own failure): no evidence either way,
+     * so nothing about the run before is changed and no second run is asked
+     * for. A first failure - the run before had not failed - of a web or TCP
+     * check asks for one confirming run, unless the grid's own next run
+     * comes sooner.
+     */
+    finished(code: string, outcome?: { down: boolean }): void {
         const s = this.slots.get(code);
-        if (s !== undefined) s.inFlight = false;
+        if (s === undefined) return;
+        s.inFlight = false;
+        if (outcome === undefined) return;
+        if (outcome.down && !s.lastDown && CONFIRM_KINDS.has(s.check.kind)) {
+            const at = this.now() + confirmDelayMs(s.intervalMs);
+            if (at < s.dueMs) s.confirmAtMs = at;
+        }
+        s.lastDown = outcome.down;
     }
 }

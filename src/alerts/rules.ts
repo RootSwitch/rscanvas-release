@@ -108,6 +108,17 @@ export interface RulesConfig {
         errors: Levels | null;
         discards: Levels | null;
         util: Levels | null;
+        /** Link flapping (alerts/linkflap.ts): drops in the last hour. Absent
+         *  or null means no level - the rule ships off. */
+        flap?: Levels | null;
+        /** A tracked port up slower than it was (alerts/speeddrop.ts).
+         *  Absent means SPEED_DROP_DEFAULT: off. */
+        speedDrop?: BoolRule;
+        /** Discards alert only where they are at least this share of the
+         *  traffic that way (DISCARD_SHARE_KIND below): `warn` is the
+         *  percentage, `crit` is not used. Absent, null or 0: no such
+         *  condition, and discards are judged on their rate alone. */
+        discardShare?: Levels | null;
     };
     deviceDown: BoolRule;
     /** Service checks' yes/no rules (slice 58); their levelled ones live in
@@ -127,6 +138,13 @@ export interface RulesConfig {
     /** An outside target losing pings (slice 68). Absent means
      *  PING_LOSS_DEFAULT: off. */
     pingLoss?: BoolRule;
+    /** How much a device logs (alerts/lograte.ts): lines received from its
+     *  address in the rule's window. Absent or null means no level - the
+     *  rule ships off. */
+    logRate?: Levels | null;
+    /** A watched sensor with no reading while its device answers (slice
+     *  76). Absent means NO_READING_DEFAULT: on. */
+    noReading?: BoolRule;
     overrides?: Override[];
 }
 
@@ -154,6 +172,9 @@ export interface ScanDevice {
     /** Slice 68: an outside target's loss over the ping-loss alert's window,
      *  in percent. Absent for every other device. */
     pingLossPct?: number | null;
+    /** Lines received from its address in the log-rate rule's window
+     *  (alerts/lograte.ts). Null or absent: not read. */
+    logLines?: number | null;
 }
 export interface ScanInterface {
     id?: string | null;
@@ -170,6 +191,16 @@ export interface ScanInterface {
     outErrorsPerSec?: number | null;
     inDiscardsPerSec?: number | null;
     outDiscardsPerSec?: number | null;
+    /** How many times its link dropped in the flapping rule's window, from
+     *  the link record (alerts/linkflap.ts). Null or absent: not read. */
+    linkDrops?: number | null;
+    /** For the speed alert (alerts/speeddrop.ts): the speed as the port
+     *  ADVERTISES it (speedBps above is the trusted one, an override first),
+     *  whether a speed is set by hand, and the speed it fell from while it
+     *  runs slower - null or absent when it has not fallen. */
+    advSpeedBps?: number | null;
+    speedOverridden?: boolean;
+    speedWasBps?: number | null;
 }
 export interface ScanMetric {
     code?: string | null;
@@ -178,6 +209,11 @@ export interface ScanMetric {
     value?: number | null;
     unit?: string | null;
     display?: string | null;
+    /** Slice 76: answered polls in a row on which this sensor gave no
+     *  reading, and its device's poll interval in seconds
+     *  (alerts/noreading.ts). blankPolls null or absent: not read. */
+    blankPolls?: number | null;
+    pollS?: number | null;
 }
 /**
  * One service check as the scan read it (slice 58). Classified by the
@@ -205,6 +241,9 @@ export interface ScanService {
     totalMs?: number | null;
     /** The run before's response time, when it answered (2026-10-07). */
     prevTotalMs?: number | null;
+    /** The run before failed too - a down outcome (2026-11-22). Web and TCP
+     *  checks only; absent reads as "it did not". */
+    prevDown?: boolean;
     /** An https check: its certificate rule exists even on a run that never saw one. */
     tls?: boolean;
     certDays?: number | null;
@@ -324,14 +363,96 @@ export function resolveBool(
     return resolveBoolInfo(idx, defaults, code, host, kind).rule;
 }
 
-/** The four rules every interface carries, in the engine's words. */
-export const IF_RULE_KINDS = ['if-down', 'if-errors', 'if-discards', 'if-util'] as const;
+/** The five rules every interface carries, in the engine's words. The first
+ *  four are evaluate()'s; if-flap is alerts/linkflap.ts's, resolved here so
+ *  the page and the scan read one rule. */
+export const IF_RULE_KINDS = ['if-down', 'if-errors', 'if-discards', 'if-util', 'if-flap', 'if-speed'] as const;
+
+/**
+ * A PORT UP SLOWER THAN IT WAS ships OFF (2026-11-22, the operator): it is
+ * a rule for uplinks, and most ports are not one. A desktop asleep holds
+ * its link at a tenth of its speed to listen for a wake packet; a radio's
+ * rate moves all day. Every such change is on the timeline; whether one is
+ * worth a message is the port's owner's to say - an override, for a port, a
+ * device's ports or every port (alerts/speeddrop.ts).
+ */
+export const SPEED_DROP_DEFAULT: BoolRule = { enabled: false, severity: 'warn' };
+
+/**
+ * DISCARDS AS A SHARE OF THE TRAFFIC (2026-11-22, the operator).
+ *
+ * A level in discards a second cannot be right for every port. On the
+ * author's network a firewall port copying at 2.5 Gbit/s dropped 300 packets
+ * a second - one in seven hundred - and was a critical alert; a desktop
+ * dropping 18 a second of the few hundred it was sent was a warning. Of
+ * eleven discard alerts in two months, nine were big transfers losing 0.14%
+ * or less, and they were nineteen of the twenty-three messages.
+ *
+ * So the rate that reaches a level must also be a SHARE of what the port
+ * moved that way, each direction against its own traffic. It is a second
+ * condition, not a second alert: it can only take alerts away. Its one
+ * number lives in the override tiers like a level - this kind, `warn` the
+ * percentage - so a port, a device or the fleet can have its own, and 0
+ * (or the row suspended) is the rule as it was.
+ *
+ * THE SHARE IS WORKED OUT FROM BITS. The poll reads no packet counter;
+ * every reading has bits a second each way. Packets are taken as bits /
+ * (8 x 1,500) - full-size frames - which is the FEWEST packets those bits
+ * can be, so the share is the LARGEST it can be: the estimate errs toward
+ * alerting, wherever frames are no bigger than that. On a jumbo-frame port
+ * it understates, by up to six times at 9,000 bytes; KNOWN-ISSUES says so.
+ * Reading real packet counters (two more columns on every poll of every
+ * device) is the alternative, ruled out for now by the operator.
+ *
+ * WHY HALF A PERCENT. Production's own record, fifteen days of every
+ * tracked port and the eleven alerts: every reading at 5 a second on a busy
+ * port was at or under 0.05% (the worst alert 0.14%), every one on a quiet
+ * port at or over 1.2%, and nothing lay between. Half a percent sits in
+ * that gap, three times the worst transfer and under half the mildest of
+ * the rest.
+ */
+export const DISCARD_SHARE_KIND = 'if-discard-share';
+/** The frame a packet is taken to be when packets are worked out from bits. */
+export const DISCARD_FRAME_BYTES = 1500;
+
+/** One direction's discards as a percentage of what it moved: discards over
+ *  discards plus the packets its bits make at full size. No traffic known,
+ *  or none: every packet was a discard. */
+export function discardShare(dps: number, bps: number | null | undefined): number {
+    if (!(dps > 0)) return 0;
+    const pps = typeof bps === 'number' && Number.isFinite(bps) && bps > 0 ? bps / (8 * DISCARD_FRAME_BYTES) : 0;
+    return (100 * dps) / (pps + dps);
+}
+
+/**
+ * What the discards rule judges, from one reading: `worst` is the larger of
+ * the two directions, as the rule always took it; `judged` is the larger of
+ * the directions whose discards are at least `gatePct` percent of that
+ * direction's traffic, 0 when neither is. Null is no reading - counters
+ * settling, or a non-number - and the rule freezes on it, as it did.
+ * A gate of 0 (or less, or a non-number) judges every direction: the rule
+ * before there was a share. Once, for the scan and the threshold advisor.
+ */
+export function discardsJudged(
+    inDps: number | null | undefined, outDps: number | null | undefined,
+    inBps: number | null | undefined, outBps: number | null | undefined, gatePct: number,
+): { judged: number; worst: number } | null {
+    const worst = Math.max(inDps ?? -1, outDps ?? -1);
+    if (!Number.isFinite(worst) || worst < 0) return null;
+    const gate = Number.isFinite(gatePct) && gatePct > 0 ? gatePct : 0;
+    let judged = 0;
+    for (const [d, b] of [[inDps, inBps], [outDps, outBps]] as const) {
+        if (typeof d !== 'number' || !(d > 0)) continue;
+        if (gate === 0 || discardShare(d, b) >= gate) judged = Math.max(judged, d);
+    }
+    return { judged, worst };
+}
 
 /** The yes/no rules: no levels, so an override is on or off and nothing else.
  *  An ENABLED override of one is how a port alerts under a device-wide mute
  *  (manual link-down, 2026-10-02) - resolveBoolInfo already honoured it. */
 export const BOOL_RULE_KINDS: ReadonlySet<string> = new Set(['if-down', 'device-down', 'svc-down', 'svc-content', 'path-down', 'reboot',
-    'temp-change', 'temp-room', 'fan-stopped', 'device-change', 'ping-loss']);
+    'temp-change', 'temp-room', 'fan-stopped', 'device-change', 'ping-loss', 'no-reading', 'if-speed']);
 
 /** The four rules a service check carries (slice 58): two yes/no, two levelled. */
 export const SERVICE_RULE_KINDS = ['svc-down', 'svc-content', 'svc-ms', 'svc-cert'] as const;
@@ -405,6 +526,19 @@ export const CHANGE_HOLD_S = 30 * 60;
  */
 export const PING_LOSS_DEFAULT: BoolRule = { enabled: false, severity: 'warn' };
 
+/**
+ * A WATCHED SENSOR WITH NO READING (slice 76) ships ON, because what it
+ * tells of is otherwise told by nothing: a sensor that gives no reading
+ * freezes its own rules, so the alert it might have raised cannot be, and
+ * the card goes blank on a page nobody is looking at. Off by default would
+ * leave that as it was. It waits CONFIG.noReadingAlertMin of the device
+ * answering first - an hour - which is longer than every stretch that ended
+ * by itself in two weeks of the author's network (src/alerts/noreading.ts
+ * has them). WARN: nothing is known to be wrong with the device, only that
+ * one of its readings is no longer being had.
+ */
+export const NO_READING_DEFAULT: BoolRule = { enabled: true, severity: 'warn' };
+
 /** How long a restart alert stays raised: long enough for a wall and the
  *  Alerts page to show it between glances, then it clears without an email
  *  (OPS.settleRestartClears) - nothing recovered, time passed. */
@@ -444,6 +578,12 @@ export function resolveRuleInfo(
         const b = resolveBoolInfo(idx, kind === 'if-down' ? config.ifRules.down : config.deviceDown, code, host, kind);
         return { source: b.source, muted: b.muted, levels: null };
     }
+    // A port up slower than it was (alerts/speeddrop.ts): yes or no, off
+    // until an override turns it on.
+    if (kind === 'if-speed') {
+        const b = resolveBoolInfo(idx, config.ifRules.speedDrop ?? SPEED_DROP_DEFAULT, code, host, kind);
+        return { source: b.source, muted: b.muted, levels: null };
+    }
     if (kind === 'svc-down' || kind === 'svc-content') {
         const d = kind === 'svc-down' ? config.services?.down : config.services?.content;
         const b = resolveBoolInfo(idx, d ?? SERVICE_BOOL_DEFAULT, code, host, kind);
@@ -474,6 +614,16 @@ export function resolveRuleInfo(
         const b = resolveBoolInfo(idx, config.pingLoss ?? PING_LOSS_DEFAULT, code, host, kind);
         return { source: b.source, muted: b.muted, levels: null };
     }
+    if (kind === 'no-reading') {
+        const b = resolveBoolInfo(idx, config.noReading ?? NO_READING_DEFAULT, code, host, kind);
+        return { source: b.source, muted: b.muted, levels: null };
+    }
+    // How much a device logs (alerts/lograte.ts): a level like flapping's,
+    // with none shipped - resolved here so the page and the scan read one rule.
+    if (kind === 'log-rate') {
+        const info = resolveLevelsInfo(idx, config.logRate, code, host, kind);
+        return { source: info.source, muted: info.muted, levels: info.levels };
+    }
     if (kind === 'svc-ms' || kind === 'svc-cert' || kind === 'path-loss' || kind === 'path-jitter' || kind === 'path-mos'
         || kind === 'path-tput') {
         const info = resolveLevelsInfo(idx, config.thresholds[kind], code, host, kind);
@@ -486,14 +636,22 @@ export function resolveRuleInfo(
     const defaults = kind === 'if-errors' ? config.ifRules.errors
         : kind === 'if-discards' ? config.ifRules.discards
             : kind === 'if-util' ? config.ifRules.util
-                : undefined;
-    const known = kind === 'if-errors' || kind === 'if-discards' || kind === 'if-util';
+                : kind === 'if-flap' ? config.ifRules.flap
+                    // Not an alert of its own: the share the discards rule
+                    // also asks for, resolved through the same tiers.
+                    : kind === DISCARD_SHARE_KIND ? config.ifRules.discardShare
+                        : undefined;
+    const known = kind === 'if-errors' || kind === 'if-discards' || kind === 'if-util' || kind === 'if-flap'
+        || kind === DISCARD_SHARE_KIND;
     if (!known) return { source: 'none', muted: false, levels: null };
     const info = resolveLevelsInfo(idx, defaults, code, host, kind);
     return { source: info.source, muted: info.muted, levels: info.levels };
 }
 
-function levelSeverity(
+/** Which level a reading has reached, and the line it is judged against.
+ *  Exported for the threshold advisor (alerts/advisor.ts), which replays
+ *  stored readings through it so its counts are this function's. */
+export function levelSeverity(
     kind: string, value: number, levels: Levels,
 ): [Severity | null, number | null] {
     if (LOWER_IS_BAD.has(kind)) {
@@ -506,7 +664,7 @@ function levelSeverity(
     return [null, levels.warn ?? levels.crit];
 }
 
-const round2 = (v: number): number => Math.round(v * 100) / 100;
+export const round2 = (v: number): number => Math.round(v * 100) / 100;
 
 /** "UPS1-Load 5%" -> "UPS1-Load", falling back to the kind. */
 /**
@@ -537,7 +695,7 @@ function metricLabel(m: ScanMetric): string {
     return `${m.host} ${name}${redundant ? '' : ` (${m.kind})`}`;
 }
 
-function ifLabel(i: ScanInterface): string {
+export function ifLabel(i: ScanInterface): string {
     const dev = (i.device && i.device.name) || String(i.id || '').split(':')[0];
     return `${dev} ${i.name}${i.alias ? ` (${i.alias})` : ''}`;
 }
@@ -684,22 +842,32 @@ export function evaluate(doc: ScanDoc, config: RulesConfig): Condition[] {
             });
         }
 
-        const rates: Array<[string, string, number, string]> = [
-            ['errors', 'if-errors', Math.max(i.inErrorsPerSec ?? -1, i.outErrorsPerSec ?? -1), 'pps'],
-            ['discards', 'if-discards', Math.max(i.inDiscardsPerSec ?? -1, i.outDiscardsPerSec ?? -1), 'pps'],
+        // DISCARDS ARE JUDGED AGAINST THE TRAFFIC (DISCARD_SHARE_KIND): the
+        // rate that reaches a level must also be a share of what the port
+        // moved that way. What the alert SHOWS is the rate that counted -
+        // or, when none did, the plain worst, so an alert on its way out
+        // still says what the port is doing.
+        const gate = resolveLevels(idx, config.ifRules.discardShare, i.code, dev, DISCARD_SHARE_KIND);
+        const dj = discardsJudged(i.inDiscardsPerSec, i.outDiscardsPerSec, i.inBps, i.outBps, gate?.warn ?? 0);
+        const errWorst = Math.max(i.inErrorsPerSec ?? -1, i.outErrorsPerSec ?? -1);
+        // [aspect, kind, the rate judged, the rate shown, unit]
+        const rates: Array<[string, string, number, number, string]> = [
+            ['errors', 'if-errors', errWorst, errWorst, 'pps'],
+            ['discards', 'if-discards', dj === null ? NaN : dj.judged,
+                dj === null ? NaN : dj.judged > 0 ? dj.judged : dj.worst, 'pps'],
         ];
-        for (const [aspect, kind, worst, unit] of rates) {
+        for (const [aspect, kind, judged, shown, unit] of rates) {
             const levels = resolveLevels(
                 idx, config.ifRules[aspect as 'errors' | 'discards'], i.code, dev, kind);
             if (!levels) continue;
             // Null rates (counters settling) AND garbage non-numbers both
             // freeze - neither is evidence of normal.
-            const frozen = !Number.isFinite(worst) || worst < 0;
-            const [sev, thr] = frozen ? [null, null] : levelSeverity(kind, worst, levels);
+            const frozen = !Number.isFinite(judged) || judged < 0;
+            const [sev, thr] = frozen ? [null, null] : levelSeverity(kind, judged, levels);
             out.push({
                 key: `if:${i.code}:${aspect}`, severity: sev, frozen,
                 kind, host: dev, code: i.code, label: `${label} ${aspect}`,
-                value: frozen ? null : round2(worst), threshold: thr, unit,
+                value: frozen ? null : round2(shown), threshold: thr, unit,
             });
         }
 
@@ -870,10 +1038,31 @@ export function evaluate(doc: ScanDoc, config: RulesConfig): Condition[] {
             continue;
         }
         if (downRule) {
+            // TWO FAILED RUNS IN A ROW (2026-11-22, the operator): one failed
+            // run is as often a lost packet as an outage, and the scan sees
+            // that one run many times over, so the machine's "two scans in a
+            // row" was passed by a single miss - a critical alert and two
+            // messages for one unanswered request. Down is this run AND the
+            // one before; the check's own schedule takes that second run
+            // soon after a first failure (src/checks/model.ts CONFIRM_KINDS)
+            // so a real outage waits half a minute, not an interval. The
+            // content rule below is NOT this: a wrong page is an answer.
+            //
+            // AND ONE FAILED RUN ENDS NOTHING EITHER (2026-11-28, an outside
+            // review; the response-time rule below learned the same on
+            // 11-22). A failed run with a good one before it is not down -
+            // and it was emitted as normal, which to an OPEN alert counts
+            // toward clearing. So an outage with one answered request in the
+            // middle of it was cleared BY THE FAILING RUN after that request,
+            // and raised again by the next: a "resolved" for a service that
+            // was failing as it was sent. A lone failure is evidence of
+            // neither an outage nor a recovery, and is frozen: nothing
+            // raises on it and nothing clears.
             const reason = s.downReason ?? null;
+            const down = reason !== null && s.prevDown === true;
             out.push({
-                key: `svc:${code}:down`, severity: reason !== null ? downRule.severity : null, frozen: false,
-                kind: 'svc-down', host, code, label: reason !== null ? `${name}: ${reason}` : name,
+                key: `svc:${code}:down`, severity: down ? downRule.severity : null, frozen: reason !== null && !down,
+                kind: 'svc-down', host, code, label: down ? `${name}: ${reason}` : name,
                 value: s.httpStatus ?? null, threshold: null, unit: '',
             });
         }
@@ -894,9 +1083,24 @@ export function evaluate(doc: ScanDoc, config: RulesConfig): Condition[] {
             // way. So the alert is the MILDER of this run and the one before:
             // warn needs both over warn, crit both over crit, and a run before
             // that did not answer (or none at all) starts no streak.
+            //
+            // AND SUCH A RUN, IF IT IS SLOW, ENDS NONE EITHER (2026-11-22, the
+            // operator; read out of this rule by the threshold advisor's
+            // replay of it). A slow run with no answered run before it used
+            // to be normal - it starts no streak - and to an OPEN alert a
+            // normal reading counts toward clearing. So one unanswered run
+            // in a slow stretch cleared the alert, on the slow run after it,
+            // and the run after that raised it again: a clear and a raise
+            // for a service that had not changed. A run at or over a level
+            // with no run before it to make two is evidence of neither a
+            // streak nor a recovery, and is FROZEN: nothing raises on it and
+            // nothing clears. A run under every level is an answer in good
+            // time whatever came before it, and stays normal.
             const v = s.answered === true ? s.totalMs : null;
-            const frozen = typeof v !== 'number' || !Number.isFinite(v);
+            const answered = typeof v === 'number' && Number.isFinite(v);
             const prev = typeof s.prevTotalMs === 'number' && Number.isFinite(s.prevTotalMs) ? s.prevTotalMs : null;
+            const alone = answered && prev === null && levelSeverity('svc-ms', v as number, msLevels)[0] !== null;
+            const frozen = !answered || alone;
             const [sev, thr] = frozen ? [null, null]
                 : prev === null ? [null, levelSeverity('svc-ms', v as number, msLevels)[1]]
                     : levelSeverity('svc-ms', Math.min(v as number, prev), msLevels);

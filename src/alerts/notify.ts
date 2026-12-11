@@ -45,8 +45,13 @@ import { OPS, type AlertRecord } from '../store/index.ts';
 import { NOTIFIER_APP } from './events.ts';
 import { varsFor, render, type AlertEvent, type Alert } from './templates.ts';
 import { GROUP_KIND, parseGroupKey, groupDetail } from './groups.ts';
-import { digestMessage, type NotifyBudget } from './notify-budget.ts';
+import { digestMessage, type NotifyBudget, type HeldNotice } from './notify-budget.ts';
 import { step } from '../store/caller.ts';
+import { backoffS } from './backoff.ts';
+import {
+    recipientsFor, severitiesFor, recipientKey, NTFY_CHANNEL,
+    type Route, type Everyone, type Group, type RouteScope, type RouteMode, type Severity,
+} from './routes.ts';
 
 const NL = String.fromCharCode(10);
 
@@ -85,8 +90,23 @@ interface SendResult { ok: boolean; detail: string }
 
 // --- syslog ------------------------------------------------------------------
 
-/** SD-PARAM values escape backslash, quote and closing bracket (RFC 5424 6.3.3). */
-const sdEscape = (v: string): string => v.replace(/[\\"\]]/g, (c) => `\\${c}`);
+/** SD-PARAM values escape backslash, quote and closing bracket (RFC 5424
+ *  6.3.3) - and carry no control character: a value here can be a host name
+ *  a syslog sender chose, and a line break in it broke the one line a
+ *  datagram is (2026-11-28, an outside review). */
+export const sdEscape = (v: string): string =>
+    v.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').replace(/[\\"\]]/g, (c) => `\\${c}`);
+
+/**
+ * One RFC 5424 line, whole. ONE LINE: whatever reaches it - the message was
+ * already flattened, the structured data was not - no line break leaves here.
+ */
+export function syslogLine(
+    pri: number, ts: string, hostname: string, app: string, pid: number, event: string, sd: string, message: string,
+): string {
+    return `<${pri}>1 ${ts} ${hostname} ${app} ${pid} ${event.toUpperCase()} ${sd} ${message}`
+        .replace(/[\r\n\u0085\u2028\u2029]+/g, ' ');
+}
 
 const clamp = (v: number, lo: number, hi: number, dflt: number): number =>
     Number.isInteger(v) && v >= lo && v <= hi ? v : dflt;
@@ -120,8 +140,7 @@ function sendSyslogDatagram(severity: number, event: string, sd: string, message
     // this APP-NAME to break the self-feeding loop (a notification matching
     // its own rule - see the constant's comment in events.ts). One constant,
     // two ends, no drift.
-    const line = `<${pri}>1 ${ts} ${os.hostname()} ${NOTIFIER_APP} ${process.pid} `
-        + `${event.toUpperCase()} ${sd} ${flat}`;
+    const line = syslogLine(pri, ts, os.hostname(), NOTIFIER_APP, process.pid, event, sd, flat);
 
     return new Promise((resolve) => {
         const sock = dgram.createSocket('udp4');
@@ -153,21 +172,29 @@ const ntfyTag = (event: AlertEvent, severity: string): string =>
 const headerSafe = (s: string): string => s.replace(/[^\x20-\x7E]/g, '?').slice(0, 250);
 
 function sendNtfy(
-    event: AlertEvent, alert: AlertRecord, title: string, message: string,
+    event: AlertEvent, alert: AlertRecord, title: string, message: string, topic: string,
 ): Promise<SendResult> {
-    return sendNtfyMessage(title, message, ntfyPriority(event, alert.severity), ntfyTag(event, alert.severity));
+    return sendNtfyMessage(title, message, ntfyPriority(event, alert.severity), ntfyTag(event, alert.severity), topic);
 }
 
-/** One ntfy message: an alert's, or a digest's. */
-async function sendNtfyMessage(title: string, message: string, priority: string, tag: string): Promise<SendResult> {
+/** One ntfy message to one topic: an alert's, a digest's, or a test. The
+ *  SERVER and its token are the environment's; the topic is everyone's or a
+ *  route's (alerts/routes.ts). */
+async function sendNtfyMessage(
+    title: string, message: string, priority: string, tag: string, topicName: string,
+): Promise<SendResult> {
     const server = CONFIG.alertNtfyServer.trim().replace(/\/+$/, '');
-    const topic = CONFIG.alertNtfyTopic.trim();
+    const topic = topicName.trim();
     if (server === '' || topic === '') return { ok: false, detail: 'ntfy server/topic not configured' };
     if (!/^https?:\/\//i.test(server)) return { ok: false, detail: 'ntfy server must start with http:// or https://' };
 
     try {
         const res = await fetch(`${server}/${encodeURIComponent(topic)}`, {
             method: 'POST',
+            // A redirect is a failure, said as one (2026-11-28). Followed, a
+            // 301 or 302 turns this POST into a GET of wherever it points,
+            // and that page's 200 was recorded as the message delivered.
+            redirect: 'error',
             body: message,
             headers: {
                 Title: headerSafe(title),
@@ -178,8 +205,11 @@ async function sendNtfyMessage(title: string, message: string, priority: string,
             signal: AbortSignal.timeout(15_000),
         });
         await res.text().catch(() => ''); // drain: an unread body pins the socket
+        // The topic is not in what is logged: on a public ntfy server a
+        // topic's name is all that keeps a stranger from subscribing, and
+        // the notifications log is read by everyone who can read alerts.
         if (!res.ok) return { ok: false, detail: `${server}: HTTP ${res.status}` };
-        return { ok: true, detail: `${server}/${topic}` };
+        return { ok: true, detail: server };
     } catch (err) {
         return { ok: false, detail: (err as Error).message };
     }
@@ -211,6 +241,8 @@ function smtpConfig(): SMTPTransport.Options {
     return cfg;
 }
 
+/** ALERT_SMTP_TO as a list: everyone's addresses, where the environment
+ *  names them. */
 const recipients = (): string[] =>
     CONFIG.alertSmtpTo.split(',').map((a) => a.trim()).filter((a) => a !== '');
 
@@ -224,19 +256,27 @@ const recipients = (): string[] =>
  * notifications log is least able to answer "did anyone get told" - which is
  * an argument for having more than one channel, not against having this one.
  */
-async function sendMail(subject: string, body: string): Promise<SendResult> {
+async function sendMail(subject: string, body: string, to: readonly string[]): Promise<SendResult> {
     const cfg = smtpConfig();
     if (cfg.host === undefined || cfg.host === '') return { ok: false, detail: 'no SMTP host configured' };
     const from = CONFIG.alertSmtpFrom.trim();
-    const to = recipients();
     if (from === '') return { ok: false, detail: 'no From address configured' };
     if (to.length === 0) return { ok: false, detail: 'no recipients configured' };
 
     let transport: Transporter | null = null;
     try {
         transport = nodemailer.createTransport(cfg);
-        const info = await transport.sendMail({ from, to, subject, text: body });
-        return { ok: true, detail: info.response ?? 'accepted' };
+        // ONE MESSAGE TO EVERYONE CONCERNED, all in To (rulings 4 and 5): each
+        // sees who else was told. A relay may refuse some addresses and take
+        // the rest; the attempt is then delivered, and the ones it refused
+        // are named in the log line, where Health reads them.
+        const info = await transport.sendMail({ from, to: [...to], subject, text: body });
+        const refused = (info.rejected ?? []).map((a) => String(a));
+        return {
+            ok: true,
+            detail: (info.response ?? 'accepted')
+                + (refused.length > 0 ? ` - the relay refused ${refused.length} of ${to.length}: ${refused.join(', ')}` : ''),
+        };
     } catch (err) {
         return { ok: false, detail: (err as Error).message };
     } finally {
@@ -250,14 +290,107 @@ async function sendMail(subject: string, body: string): Promise<SendResult> {
 // --- dispatch ----------------------------------------------------------------
 
 const syslogEnabled = (): boolean => CONFIG.alertSyslogHost.trim() !== '';
+
+// --- who is told (SLICE-NOTIFY-ROUTING-PLAN.md) -------------------------------
+
 /**
- * All three of host, from and to. A half-configured channel is OFF, not
- * broken: without this a deployment that set only ALERT_SMTP_HOST would
+ * Who is told, as one pass reads it: everyone's destination and the routes
+ * (alerts/routes.ts). WHO lives in the page and the database; HOW a message
+ * leaves the box - the relay, From, the ntfy server and token - and every
+ * secret stay in the environment (ruling 1).
+ *
+ * EVERYONE is ALERT_SMTP_TO and ALERT_NTFY_TOPIC wherever the environment
+ * sets them, exactly as before this existed - no variable changed meaning -
+ * and the page's list only where it sets none. `from` says which, for the
+ * page to show.
+ */
+export interface Routing {
+    everyone: Everyone;
+    routes: Route[];
+    from: { emails: 'environment' | 'page' | 'none'; topic: 'environment' | 'page' | 'none' };
+}
+
+/** Everyone's destination from the environment alone: what applies with no
+ *  database to ask, and what applied before routes existed. */
+export function envRouting(): Routing {
+    const emails = recipients();
+    const topic = CONFIG.alertNtfyTopic.trim();
+    return {
+        everyone: { emails, ntfyTopic: topic === '' ? null : topic },
+        routes: [],
+        from: { emails: emails.length > 0 ? 'environment' : 'none', topic: topic !== '' ? 'environment' : 'none' },
+    };
+}
+
+/**
+ * Read who is told. A REFUSED READ FALLS BACK TO THE ENVIRONMENT'S EVERYONE
+ * and says so: the alerting must never wait on this feature's tables - code
+ * that arrives before its schema, a lane that is busy - and telling everyone
+ * something a route would have kept to one team is the safe way to be wrong.
+ */
+export async function loadRouting(lane: 'jobs' | 'interactive', warn?: (line: string) => void): Promise<Routing> {
+    const base = envRouting();
+    try {
+        const [routes, everyone] = [await OPS.notifyRoutes(lane), await OPS.notifyEveryone(lane)];
+        if (!routes.ok || !everyone.ok) {
+            warn?.(`routes unreadable (${!routes.ok ? routes.reason : (everyone as { reason?: string }).reason}) - `
+                + 'telling everyone, as the environment names them, until they read again');
+            return base;
+        }
+        const page = everyone.rows[0];
+        const pageTopic = (page?.ntfy_topic ?? '').trim();
+        return {
+            everyone: {
+                emails: base.everyone.emails.length > 0 ? base.everyone.emails : [...(page?.emails ?? [])],
+                ntfyTopic: base.everyone.ntfyTopic ?? (pageTopic === '' ? null : pageTopic),
+            },
+            routes: routes.rows.map((r): Route => ({
+                id: r.id, name: r.name, scope: r.scope as RouteScope, target: r.target, emails: [...r.emails],
+                ntfyTopic: r.ntfy_topic, mode: r.mode as RouteMode, minSeverity: r.min_severity as Severity, enabled: r.enabled,
+            })),
+            from: {
+                emails: base.everyone.emails.length > 0 ? 'environment' : (page?.emails ?? []).length > 0 ? 'page' : 'none',
+                topic: base.everyone.ntfyTopic !== null ? 'environment' : pageTopic !== '' ? 'page' : 'none',
+            },
+        };
+    } catch (err) {
+        warn?.(`routes unreadable (${(err as Error).message}) - telling everyone, as the environment names them`);
+        return base;
+    }
+}
+
+/** Is there any address at all to mail - everyone's, or an enabled route's? */
+const anyEmails = (r: Routing): boolean =>
+    r.everyone.emails.length > 0 || r.routes.some((x) => x.enabled && x.emails.length > 0);
+/** ...and any ntfy topic? */
+const anyTopics = (r: Routing): boolean =>
+    r.everyone.ntfyTopic !== null || r.routes.some((x) => x.enabled && x.ntfyTopic !== null);
+
+/** The relay half of email: where it leaves from. Who it goes to is the routing's. */
+const smtpRelaySet = (): boolean => CONFIG.alertSmtpHost.trim() !== '' && CONFIG.alertSmtpFrom.trim() !== '';
+
+/** Is there a relay and a From to send mail by? The daily summary has its
+ *  own list (alerts/daily-summary.ts) and asks only this of the environment. */
+export const mailRelaySet = smtpRelaySet;
+
+/**
+ * THE DAILY SUMMARY, sent: one plain-text message to its own list, by the
+ * relay the environment names. It belongs to no alert, so nothing is written
+ * to the notifications log - the caller keeps its record (daily_summary) -
+ * and it takes nothing from the alerts' sending budget. What ok means is
+ * what it means for any mail here: the relay accepted it.
+ */
+export function sendSummaryMail(subject: string, body: string, to: readonly string[]): Promise<{ ok: boolean; detail: string }> {
+    return sendMail(subject, body, to);
+}
+const ntfyServerSet = (): boolean => CONFIG.alertNtfyServer.trim() !== '';
+
+/**
+ * A relay, a From and SOMEBODY to send to. A half-configured channel is OFF,
+ * not broken: without this a deployment that set only ALERT_SMTP_HOST would
  * accrue an unpayable debt on every alert and never deliver one.
  */
-const emailEnabled = (): boolean =>
-    CONFIG.alertSmtpHost.trim() !== '' && CONFIG.alertSmtpFrom.trim() !== ''
-    && recipients().length > 0;
+const emailEnabled = (r: Routing = envRouting()): boolean => smtpRelaySet() && anyEmails(r);
 
 /**
  * WHICH CHANNELS ARE CONFIGURED, AND WHICH ARE HALF-CONFIGURED.
@@ -286,15 +419,26 @@ export interface ChannelConfig {
     incomplete: Record<string, string[]>;
 }
 
-export function channelConfig(): ChannelConfig {
+/**
+ * `routing` is who is told as the database has it (loadRouting). With it, a
+ * channel's recipient half is satisfied by ANY address or topic - everyone's
+ * in the page, or a route's - not only by its variable; without it (no
+ * database yet, or a caller that has none) the environment alone is judged,
+ * as before.
+ */
+export function channelConfig(routing?: Routing): ChannelConfig {
     const enabled: string[] = [];
     const incomplete: Record<string, string[]> = {};
+    const r = routing ?? envRouting();
+    // Named so the fix is findable from the line: the variable, or the page.
+    const orPage = (name: string, what: string): string =>
+        (routing === undefined ? name : `${name} (or ${what} on System, Notifications)`);
 
     if (syslogEnabled()) enabled.push('syslog');
 
     const ntfyParts = {
         ALERT_NTFY_SERVER: CONFIG.alertNtfyServer.trim(),
-        ALERT_NTFY_TOPIC: CONFIG.alertNtfyTopic.trim(),
+        [orPage('ALERT_NTFY_TOPIC', 'a topic')]: anyTopics(r) ? 'set' : '',
     };
     const ntfyMissing = Object.entries(ntfyParts).filter(([, v]) => v === '').map(([k]) => k);
     if (ntfyMissing.length === 0) enabled.push('ntfy');
@@ -303,7 +447,7 @@ export function channelConfig(): ChannelConfig {
     const smtpParts = {
         ALERT_SMTP_HOST: CONFIG.alertSmtpHost.trim(),
         ALERT_SMTP_FROM: CONFIG.alertSmtpFrom.trim(),
-        ALERT_SMTP_TO: recipients().join(','),
+        [orPage('ALERT_SMTP_TO', 'a list')]: anyEmails(r) ? 'set' : '',
     };
     const smtpMissing = Object.entries(smtpParts).filter(([, v]) => v === '').map(([k]) => k);
     if (smtpMissing.length === 0) enabled.push('email');
@@ -330,8 +474,7 @@ export function isNotifyConfigSane(cfg = channelConfig()): { healthy: boolean; p
             .join('; '),
     };
 }
-const ntfyEnabled = (): boolean =>
-    CONFIG.alertNtfyServer.trim() !== '' && CONFIG.alertNtfyTopic.trim() !== '';
+const ntfyEnabled = (r: Routing = envRouting()): boolean => ntfyServerSet() && anyTopics(r);
 
 async function recordAttempt(
     alertId: string, channel: string, event: string, r: SendResult,
@@ -363,9 +506,17 @@ async function recordAttempt(
  */
 export async function dispatchEvent(
     event: AlertEvent, alert: AlertRecord,
-    opts: { retry?: boolean; budget?: NotifyBudget; now?: number } = {},
+    opts: { retry?: boolean; budget?: NotifyBudget; now?: number; routing?: Routing } = {},
 ): Promise<boolean> {
     step(`${event} for alert ${alert.id}`);
+    // When this dispatch began: a reminder's clock is stamped with it (below).
+    const startedAt = new Date();
+    // WHO IS TOLD (alerts/routes.ts). The pass hands its one reading of the
+    // routes down; a caller with none reads them here. With no route there
+    // is nothing to match and the alert's groups are not asked for: every
+    // event goes to everyone, exactly as before routes existed.
+    const routing = opts.routing ?? await loadRouting('jobs');
+    const to = await recipientsOf(event, alert, routing);
     const vars = varsFor(toTemplateAlert(alert), event);
     const isClear = event === 'clear';
     // A group alert (slice 55) names the devices it stands in for, looked up
@@ -391,8 +542,13 @@ export async function dispatchEvent(
         // channel that delivered any of raise/escalate/renotify SINCE the
         // escalation has heard about the crit by some name and is settled;
         // one that only heard the WARN raise has not.
+        //
+        // A raise debt that a FAILED REMINDER reopened is scoped by that
+        // reminder (raiseDebtSince): since the raise, every channel has
+        // delivered - the raise itself - and the retry settled the debt
+        // without sending anything.
         const since = (event === 'escalate' ? alert.escalated_ts
-            : isClear ? alert.cleared_ts : alert.raised_ts) ?? alert.first_breach_ts;
+            : isClear ? alert.cleared_ts : raiseDebtSince(alert)) ?? alert.first_breach_ts;
         const d = await OPS.channelsDelivered(
             alert.id, isClear ? ['clear'] : ['raise', 'escalate', 'renotify'], since);
         if (!d.ok) throw new Error(`lane refused channelsDelivered (${d.reason})`);
@@ -411,7 +567,12 @@ export async function dispatchEvent(
         if (done.has(channel)) return;
         const key = `${alert.id}|${event}|${channel}`;
         if (opts.budget !== undefined && !opts.budget.take(channel, now)) {
-            opts.budget.hold(channel, key, { alertId: alert.id, event, severity: alert.severity, line, heldAt: now });
+            // Held with WHO it was for, so the digest reaches the same people.
+            const topic = to.topics.find((t) => t.channel === channel)?.topic;
+            opts.budget.hold(channel, key, {
+                alertId: alert.id, event, severity: alert.severity, line, heldAt: now,
+                ...(channel === 'email' ? { to: to.emails } : topic !== undefined ? { topic } : {}),
+            });
             held = true;
             return;
         }
@@ -424,10 +585,17 @@ export async function dispatchEvent(
         allOk = allOk && r.ok;
     };
 
+    // Syslog forwarding is not routed: a collector is told everything.
     if (syslogEnabled()) await deliver('syslog', () => sendSyslog(event, alert, line));
-    if (ntfyEnabled()) await deliver('ntfy', () => sendNtfy(event, alert, title, line));
-    if (emailEnabled()) {
-        await deliver('email', () => sendMail(title, render(isClear ? TMPL.bodyClear : TMPL.bodyRaise, vars)));
+    // ntfy, one send per topic, each its own channel: a mistyped topic then
+    // retries alone and its failures name it.
+    if (ntfyServerSet()) {
+        for (const t of to.topics) await deliver(t.channel, () => sendNtfy(event, alert, title, line, t.topic));
+    }
+    // Email, one message to everyone concerned. An alert whose routes leave
+    // nobody to mail owes the channel nothing.
+    if (smtpRelaySet() && to.emails.length > 0) {
+        await deliver('email', () => sendMail(title, render(isClear ? TMPL.bodyClear : TMPL.bodyRaise, vars), to.emails));
     }
 
     // No channel enabled: nothing owed, and saying otherwise would accumulate
@@ -445,7 +613,7 @@ export async function dispatchEvent(
         // done, settles it. A renotify still restarts its clock - the other
         // channels were told - or it would repeat on them every pass.
         if (event === 'renotify') {
-            const r = await OPS.markRenotified(alert.id, new Date());
+            const r = await OPS.markRenotified(alert.id, startedAt);
             if (!r.ok) throw new Error(`lane refused markRenotified (${r.reason})`);
         }
         return false;
@@ -453,10 +621,90 @@ export async function dispatchEvent(
     const m = await OPS.markNotified(alert.id, which, delivered, new Date());
     if (!m.ok) throw new Error(`lane refused markNotified (${m.reason})`);
     if (event === 'renotify') {
-        const r = await OPS.markRenotified(alert.id, new Date());
+        // Stamped with when this dispatch BEGAN, not when it ended: what the
+        // reminder delivered is then on record at or after the stamp, and a
+        // retry of what it did not deliver can tell the two apart.
+        const r = await OPS.markRenotified(alert.id, startedAt);
         if (!r.ok) throw new Error(`lane refused markRenotified (${r.reason})`);
     }
     return delivered;
+}
+
+/**
+ * WHERE A RAISE DEBT'S DELIVERIES ARE COUNTED FROM (2026-11-28, an outside
+ * review). A retry skips the channels that have already delivered this debt,
+ * and "this debt" was everything since the alert was raised. That is right
+ * for a raise that never got through. It is wrong for a REMINDER that failed
+ * on a channel: the failure reopens the raise debt, the retry asks who has
+ * delivered since the raise, the answer is every channel - each delivered
+ * the raise, hours ago - and the debt was settled with nothing sent. The
+ * comments said a failed reminder "retries per channel from there"; it was
+ * dropped, and its clock restarted.
+ *
+ * A reminder goes only to an alert whose raise is settled, so an open raise
+ * debt on an alert with a reminder stamped after its raise IS that
+ * reminder's, and its deliveries count from the stamp - which is when the
+ * reminder's dispatch began (dispatchEvent), so the channels it did reach
+ * are on record after it and are skipped.
+ */
+export function raiseDebtSince(a: Pick<AlertRecord, 'raised_ts' | 'renotified_ts'>): Date | null {
+    if (a.raised_ts !== null && a.renotified_ts !== null && a.renotified_ts > a.raised_ts) return a.renotified_ts;
+    return a.raised_ts;
+}
+
+/**
+ * Who an event on this alert is told to, now: its groups as the database
+ * gives them at this send (ruling 11), matched against the routes. A refused
+ * read of the groups is an alert in no group - everyone's - for the reason
+ * loadRouting falls back: never silent, and never a team told nothing.
+ */
+async function recipientsOf(
+    event: AlertEvent, alert: Pick<AlertRecord, 'host' | 'kind' | 'alert_key' | 'severity' | 'escalated_ts'>, routing: Routing,
+): Promise<ReturnType<typeof recipientsFor>> {
+    let groups: Group[] = [];
+    if (routing.routes.some((r) => r.enabled)) {
+        const g = await OPS.alertGroups('jobs', alert.host, alert.kind, alert.alert_key).catch(() => null);
+        if (g !== null && g.ok) groups = g.rows;
+    }
+    return recipientsFor(severitiesFor(event, alert.severity, alert.escalated_ts !== null), groups, routing.routes, routing.everyone);
+}
+
+/** The same question for the page's "who is told about": an alert that does
+ *  not exist yet, described by what it would carry. */
+export async function whoIsTold(
+    lane: 'jobs' | 'interactive', routing: Routing,
+    alert: { host: string | null; kind: string; alertKey: string }, severities: Severity[],
+): Promise<{ groups: Group[]; recipients: ReturnType<typeof recipientsFor> } | { refused: string }> {
+    const g = await OPS.alertGroups(lane, alert.host, alert.kind, alert.alertKey);
+    if (!g.ok) return { refused: g.reason };
+    return { groups: g.rows, recipients: recipientsFor(severities, g.rows, routing.routes, routing.everyone) };
+}
+
+/**
+ * A TEST MESSAGE to one destination, sent at once: a channel as the
+ * environment has it, everyone's list or topic, or one route's. It names
+ * the destination it was sent to, owes nothing and is logged against no
+ * alert - the caller writes the audit line. The first-hour walkthrough had
+ * to arm a log rule and run `logger` to see a channel work.
+ */
+export async function sendTest(
+    dest: { emails?: readonly string[]; topic?: string | null; syslog?: boolean }, name: string,
+): Promise<Array<{ channel: string; ok: boolean; detail: string }>> {
+    const out: Array<{ channel: string; ok: boolean; detail: string }> = [];
+    const title = `[RSCanvas] test: ${name}`;
+    const line = `test of ${name} - sent from System, Notifications; nothing is wrong`;
+    if (dest.syslog === true) {
+        out.push({ channel: 'syslog', ...await sendSyslogDatagram(5, 'test', `[rscanvas@0 event="test"]`, line) });
+    }
+    if (dest.topic != null && dest.topic.trim() !== '') {
+        out.push({ channel: 'ntfy', ...await sendNtfyMessage(title, line, '3', 'mag', dest.topic) });
+    }
+    if (dest.emails !== undefined && dest.emails.length > 0) {
+        const body = [new Date().toISOString().replace('T', ' ').replace(/\.\d+Z$/, 'Z'),
+            `This is a test of ${name}, sent from System, Notifications. Nothing is wrong.`, '', '-- RSCanvas'].join(NL);
+        out.push({ channel: 'email', ...await sendMail(title, body, dest.emails) });
+    }
+    return out;
 }
 
 /** An alert as OPS.getAlert reads it: the row and its live gates. */
@@ -537,9 +785,9 @@ export function queuedEventGate(type: 'raise' | 'escalate' | 'clear', a: GatedAl
     return 'send';
 }
 
-/** The parent's curve: 60s doubling per failure, capped at 15 minutes. */
-export const backoffS = (attempts: number): number =>
-    Math.min(60 * 2 ** Math.max(0, attempts - 1), 900);
+/** The parent's curve: 60s doubling per failure, capped at 15 minutes
+ *  (alerts/backoff.ts, which the daily summary's retries read too). */
+export { backoffS };
 
 // The backoff gates FAILURES, not attempts. notify_attempts is zeroed on every
 // success, so a zero counter means nothing is being retried and the event is
@@ -568,8 +816,9 @@ export interface RetryReport {
  * anything the scan raised while dispatch was failing or absent - the queue
  * is the database, so nothing depends on which process was alive when.
  */
-export async function retryPass(now = new Date(), budget?: NotifyBudget): Promise<RetryReport> {
-    if (!syslogEnabled() && !ntfyEnabled() && !emailEnabled()) {
+export async function retryPass(now = new Date(), budget?: NotifyBudget, routes?: Routing): Promise<RetryReport> {
+    const routing = routes ?? await loadRouting('jobs');
+    if (!syslogEnabled() && !ntfyEnabled(routing) && !emailEnabled(routing)) {
         return { sent: 0, owed: { raise: 0, escalate: 0, clear: 0, renotify: 0 }, oldestOwedTs: null };
     }
     // Maintenance windows (slice 22): the owed queries exclude in-window
@@ -601,7 +850,7 @@ export async function retryPass(now = new Date(), budget?: NotifyBudget): Promis
     if (!raises.ok) throw new Error(`lane refused the raise queue (${raises.reason})`);
     for (const r of raises.rows) {
         if (!due(r, now)) continue;
-        if (await dispatchEvent('raise', r, { retry: true, budget })) sent++;
+        if (await dispatchEvent('raise', r, { retry: true, budget, routing })) sent++;
     }
     // The third queue (DECISIONS-2026-09-01 ruling 1): escalations whose
     // live dispatch was skipped by a window or policy, or failed. Disjoint
@@ -613,14 +862,14 @@ export async function retryPass(now = new Date(), budget?: NotifyBudget): Promis
     if (!escalates.ok) throw new Error(`lane refused the escalate queue (${escalates.reason})`);
     for (const r of escalates.rows) {
         if (!due(r, now)) continue;
-        if (await dispatchEvent('escalate', r, { retry: true, budget })) sent++;
+        if (await dispatchEvent('escalate', r, { retry: true, budget, routing })) sent++;
     }
     step('reading the clear queue');
     const clears = await OPS.alertsOwingClear();
     if (!clears.ok) throw new Error(`lane refused the clear queue (${clears.reason})`);
     for (const r of clears.rows) {
         if (!due(r, now)) continue;
-        if (await dispatchEvent('clear', r, { retry: true, budget })) sent++;
+        if (await dispatchEvent('clear', r, { retry: true, budget, routing })) sent++;
     }
     // The renotify generator (DECISIONS-2026-09-01 ruling 2): OFF unless
     // ALERT_RENOTIFY_H is set, crit-only, ack-aware, clock restarted by any
@@ -637,7 +886,7 @@ export async function retryPass(now = new Date(), budget?: NotifyBudget): Promis
         renotifyOwed = renotifies.rows.length;
         for (const r of renotifies.rows) {
             if (!due(r, now)) continue;
-            if (await dispatchEvent('renotify', r, { budget })) sent++;
+            if (await dispatchEvent('renotify', r, { budget, routing })) sent++;
         }
     }
     const untold = [...raises.rows, ...escalates.rows];
@@ -664,24 +913,51 @@ export async function retryPass(now = new Date(), budget?: NotifyBudget): Promis
  * notices stay held for the next minute; the alerts' own retries carry on
  * underneath as before. Returns the digests delivered.
  */
-export async function flushDigests(budget: NotifyBudget, now = Date.now()): Promise<number> {
+export async function flushDigests(budget: NotifyBudget, now = Date.now(), routes?: Routing): Promise<number> {
     let delivered = 0;
+    let routing: Routing | undefined = routes;
     for (const { channel, keys, notices } of budget.dueDigests(now)) {
-        step(`digest of ${notices.length} by ${channel}`);
-        const d = digestMessage(notices);
-        const sev = d.severity === 'crit' ? 2 : d.severity === 'warn' ? 4 : 5;
-        const r = channel === 'syslog'
-            ? await sendSyslogDatagram(sev, 'digest', `[rscanvas@0 event="digest" count="${notices.length}"]`, d.line)
-            : channel === 'ntfy'
-                ? await sendNtfyMessage(d.title, d.body, d.severity === 'crit' ? '5' : d.severity === 'warn' ? '4' : '3',
-                    d.severity === 'crit' ? 'rotating_light' : 'warning')
-                : await sendMail(d.title, d.body);
-        const detail = r.ok ? `in a digest of ${notices.length}` : `digest failed: ${r.detail}`.slice(0, 500);
-        const log = await OPS.logNotifications(
-            notices.map((x) => x.alertId), notices.map((x) => x.event), channel, r.ok, detail);
-        if (!log.ok) throw new Error(`lane refused the digest's notification log (${log.reason})`);
-        budget.digestSent(channel, now, r.ok ? keys : []);
-        if (r.ok) delivered++;
+        // ONE DIGEST PER DISTINCT SET OF PEOPLE (alerts/routes.ts): what the
+        // budget held is told to exactly whom its own messages would have
+        // reached - a route's alerts to the route, never to everyone because
+        // they happened to be held together. On syslog there is one set.
+        const sets = new Map<string, { keys: string[]; notices: HeldNotice[] }>();
+        notices.forEach((n, i) => {
+            const k = channel === 'email' ? recipientKey(n.to ?? []) : n.topic ?? '';
+            const s = sets.get(k) ?? { keys: [], notices: [] };
+            s.keys.push(keys[i] as string);
+            s.notices.push(n);
+            sets.set(k, s);
+        });
+        const done: string[] = [];
+        for (const set of sets.values()) {
+            step(`digest of ${set.notices.length} by ${channel}`);
+            const d = digestMessage(set.notices);
+            const sev = d.severity === 'crit' ? 2 : d.severity === 'warn' ? 4 : 5;
+            let r: SendResult;
+            if (channel === 'syslog') {
+                r = await sendSyslogDatagram(sev, 'digest', `[rscanvas@0 event="digest" count="${set.notices.length}"]`, d.line);
+            } else if (channel === 'email') {
+                // A notice held before this build carries no list: everyone's.
+                let to = set.notices[0]?.to;
+                if (to === undefined) { routing ??= await loadRouting('jobs'); to = routing.everyone.emails; }
+                r = await sendMail(d.title, d.body, to);
+            } else {
+                let topic = set.notices[0]?.topic;
+                if (topic === undefined) { routing ??= await loadRouting('jobs'); topic = routing.everyone.ntfyTopic ?? ''; }
+                r = await sendNtfyMessage(d.title, d.body, d.severity === 'crit' ? '5' : d.severity === 'warn' ? '4' : '3',
+                    d.severity === 'crit' ? 'rotating_light' : 'warning', topic);
+            }
+            const detail = r.ok ? `in a digest of ${set.notices.length}` : `digest failed: ${r.detail}`.slice(0, 500);
+            // WRITE-IN-LOOP-OK: one statement a digest SENT, and a digest is
+            // sent per distinct set of people on a channel once a minute -
+            // bounded by how many routes there are, never by how many alerts.
+            const log = await OPS.logNotifications(
+                set.notices.map((x) => x.alertId), set.notices.map((x) => x.event), channel, r.ok, detail);
+            if (!log.ok) throw new Error(`lane refused the digest's notification log (${log.reason})`);
+            if (r.ok) { done.push(...set.keys); delivered++; }
+        }
+        budget.digestSent(channel, now, done);
     }
     return delivered;
 }

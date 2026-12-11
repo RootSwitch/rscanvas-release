@@ -90,6 +90,31 @@ const r3 = await raw(bp, 'GET / HTTP/1.0\r\n\r\n');
 eq('no Host header cannot be redirected and says so', r3.startsWith('HTTP/1.1 400'), true);
 const r4 = await get(https, bp, '/e');
 eq('https still answers after plain traffic (dispatch is per connection)', r4.status, 200);
+
+// Only what can be vouched for goes into the Location (2026-11-28): the
+// Host and the target were written into it as they came.
+console.log('\nthe redirect builds its Location from a host that is one, and a path:');
+{
+    const ask = async (lines: string[]): Promise<{ status: string; location: string | null; head: string }> => {
+        const text = await raw(bp, `${lines.join('\r\n')}\r\n\r\n`);
+        const head = text.split('\r\n\r\n')[0] ?? '';
+        return { status: head.split('\r\n')[0] ?? '', location: /^location: (.*)$/mi.exec(head)?.[1]?.trim() ?? null, head };
+    };
+    const good = await ask(['GET /c?d=1 HTTP/1.1', `Host: 127.0.0.1:${bp}`, 'Connection: close']);
+    eq('an ordinary request is still a 301 to the same host, port, path and query',
+        [good.status.startsWith('HTTP/1.1 301'), good.location], [true, `https://127.0.0.1:${bp}/c?d=1`]);
+    eq('and its reply is not to be cached or sniffed', [/cache-control: no-store/i.test(good.head), /x-content-type-options: nosniff/i.test(good.head)], [true, true]);
+    for (const [what, host] of [['a space in it', 'a b'], ['a user part', 'good@evil.example'], ['nothing in it', ''], ['a path in it', 'evil.example/x']] as const) {
+        const r = await ask(['GET / HTTP/1.1', `Host: ${host}`, 'Connection: close']);
+        eq(`a Host with ${what} is refused, and no Location is made of it`, [r.status.startsWith('HTTP/1.1 400'), r.location], [true, null]);
+    }
+    const abs = await ask(['GET http://evil.example/x?y=1 HTTP/1.1', `Host: 127.0.0.1:${bp}`, 'Connection: close']);
+    eq('a target in absolute form is reduced to its path and query - its host is not followed', abs.location, `https://127.0.0.1:${bp}/x?y=1`);
+    const slashes = await ask(['GET //evil.example/x HTTP/1.1', `Host: 127.0.0.1:${bp}`, 'Connection: close']);
+    eq('a target that begins with two slashes cannot name another host', slashes.location, `https://127.0.0.1:${bp}/x`);
+    const v6 = await ask(['GET /z HTTP/1.1', 'Host: [::1]:8443', 'Connection: close']);
+    eq('a bracketed IPv6 host is a host', v6.location, 'https://[::1]:8443/z');
+}
 both.close();
 
 fs.rmSync(dir, { recursive: true, force: true });

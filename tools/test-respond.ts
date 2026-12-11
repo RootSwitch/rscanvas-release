@@ -10,6 +10,7 @@ import http from 'node:http';
 import zlib from 'node:zlib';
 import {
     readJsonBody, readBodyOr400, containsNul, acceptsGzip, sendJsonGzip, GZIP_MIN_BYTES, clientIp, crossSiteRefusal,
+    clampCount, clientFault, securityHeaders, HOST_SHAPE,
 } from '../src/http/respond.ts';
 
 // House rule since test-walk: fail unless the run reaches its verdict.
@@ -155,6 +156,32 @@ console.log('\na request from another origin cannot change anything (review F12)
     ok('Origin: null (a sandboxed frame) is refused', crossSiteRefusal(r('POST', { origin: 'null' })) !== null);
     ok('neither header - curl, a test tool - passes: CSRF is done to browsers',
         crossSiteRefusal(r('POST', {})) === null);
+}
+
+console.log('\ninputs that answered "internal error" (2026-11-28):');
+{
+    // /api/audit?limit=abc reached LIMIT as NaN, and 1.5 as itself.
+    ok('a limit is a whole number between 1 and its ceiling',
+        [clampCount('50', 100, 1000), clampCount('1.9', 100, 1000), clampCount('0', 100, 1000), clampCount('-3', 100, 1000), clampCount('99999', 100, 1000)].join() === '50,1,1,1,1000');
+    ok('and what is not a number at all is the default',
+        [clampCount('abc', 100, 1000), clampCount(null, 100, 1000), clampCount('', 100, 1000), clampCount('  ', 100, 1000), clampCount('Infinity', 100, 1000), clampCount('NaN', 100, 1000)].join() === '100,100,100,100,100,100');
+    // An id of digits past what a bigint holds, in a query or a body.
+    const pg = (code: string, message: string): Error => Object.assign(new Error(message), { code });
+    const tooBig = clientFault(pg('22003', 'value "99999999999999999999" is out of range for type bigint'));
+    ok('the database refusing an id as past any bigint is the request\'s fault: 404, no such id',
+        tooBig !== null && tooBig.status === 404 && tooBig.detail === 'no such id');
+    ok('any other error is ours, and stays a 500',
+        clientFault(pg('22003', 'value out of range: overflow')) === null
+        && clientFault(pg('23505', 'duplicate key value violates unique constraint "x"')) === null
+        && clientFault(new Error('out of range for type bigint')) === null
+        && clientFault(null) === null && clientFault('out of range for type bigint') === null);
+    // Every reply carries nosniff - the pages, the scripts and the metrics did not.
+    ok('the headers on every reply say not to sniff', securityHeaders(false)['x-content-type-options'] === 'nosniff'
+        && securityHeaders(true)['x-content-type-options'] === 'nosniff');
+    ok('a Host is a host: a name, an address, a bracketed IPv6 one, each with or without a port',
+        ['mon.example', 'mon.example:18080', '192.0.2.7:443', '[::1]', '[2001:db8::7]:8443'].every((h) => HOST_SHAPE.test(h)));
+    ok('and nothing else is',
+        ['a b', 'good@evil.example', 'evil.example/x', 'x:y', '', 'a:123456', 'h\r\nx-injected: 1'].every((h) => !HOST_SHAPE.test(h)));
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

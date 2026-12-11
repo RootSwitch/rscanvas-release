@@ -6,24 +6,30 @@
 // forever and looks entirely plausible on a chart.
 
 import { summarizeReadings, type DeviceSummary, type IfReading, type SensorReading } from './summary.ts';
-import { SYS, HR, IF, IFX, DEFAULT_TRACKED_IFTYPES, defaultTracked } from './oids.ts';
-import { createSession, get, walk, walkMany, asNumber, asString, asCounter, SnmpError, type Target } from './snmp.ts';
-import { rate32 } from './counters.ts';
+import { SYS, HR, IF, IFX, IF_STATUS_WALK, DEFAULT_TRACKED_IFTYPES, defaultTracked } from './oids.ts';
+import {
+    createSession, get, walk, walkMany, walkColumns, asNumber, asString, asCounter, SnmpError,
+    type SnmpValue, type Target,
+} from './snmp.ts';
+import { rate32, needsOctets32 } from './counters.ts';
 import { judgeRestart, type RestartVerdict } from './restart.ts';
+import { judgeLinkChange, type LinkEvent } from './linkchange.ts';
+import { judgePortChange, type PortChange } from './portchange.ts';
 import { credentialFields, sessionVersion, type Credential } from '../credentials/v3.ts';
 import { generateCode } from './codes.ts';
 import { discoverSensors } from './probe.ts';
 import { guessStencil } from '../export/stencil.ts';
-import { sensorSample, planSensorRepin, type SensorExtra } from './sensors.ts';
+import { sensorSample, planSensorRepin, hrUnitsOid, type SensorExtra } from './sensors.ts';
 import { speedTrust } from './speedtrust.ts';
-import { planRekey } from './rekey.ts';
+import { planRekey, parkLine } from './rekey.ts';
 import { capEntities, ENTITY_CAPS } from './caps.ts';
 import { CONFIG } from '../config.ts';
 import { OPS, storeFailureLane, storeRefusal, type SampleRow } from '../store/index.ts';
 import { inDomain } from '../store/bounds.ts';
 import {
     IDENT_OIDS, familyOf, osText, cleanModel, apcModel, pickEntityModel, routerosBoardFromDescr,
-    unifiModelFromDescr, wantsEntityModel, wantsIdentityRead,
+    unifiModelFromDescr, wantsEntityModel, wantsIdentityRead, cleanSerial, pickEntitySerials, wantsEntitySerial,
+    processorName,
 } from './identity.ts';
 
 /** What the identity read found (slice 66); a null is "not answered", never "is none". */
@@ -33,7 +39,15 @@ export interface IdentityRead {
     hwModel: string | null;
     fwVersion: string | null;
     fwUpgrade: string | null;
+    /** Slice 78: the agent's serial number - a vendor tree's, else
+     *  ENTITY-MIB's chassis rows (identity.ts pickEntitySerials). */
+    serial: string | null;
 }
+
+/** An identity read that answered nothing: every field "not answered". */
+export const NO_IDENTITY: Readonly<IdentityRead> = Object.freeze({
+    sysObjectId: null, osVersion: null, hwModel: null, fwVersion: null, fwUpgrade: null, serial: null,
+});
 
 export interface PollResult {
     ok: boolean;
@@ -64,6 +78,33 @@ export interface PollResult {
     speedConvictions: string[];
     /** Interfaces re-keyed to a new ifIndex this poll (re-enumeration). */
     rekeyed: string[];
+    /** Tracked interfaces whose ifLastChange moved, or whose state the two
+     *  polls saw differ (linkchange.ts). Empty on a quiet poll - the steady
+     *  state writes nothing. `ticks` is the value to store, null to leave
+     *  it; `event` is what to record, null when nothing is concluded (a
+     *  first reading, a restart). changeTs is the agent's own time of the
+     *  last change, null when its value did not move. */
+    /** Tracked interfaces whose speed, description or name moved, and those
+     *  whose "was" - the speed they fell from - is to be kept or cleared
+     *  (portchange.ts). Empty on a quiet poll. */
+    portChanges: Array<{ id: string; name: string; events: PortChange[]; was?: number | null; dropped: boolean }>;
+    linkChanges: Array<{
+        id: string; name: string; ticks: number | null; upTicks: number | null;
+        /** When the stored value says the port last changed; with `ticks`. */
+        lcTs: Date | null;
+        event: (LinkEvent & { changeTs: Date | null }) | null;
+        /** The poll before this one held the port (linkMidRead), and this
+         *  one concluded something: said in the collector's line. */
+        afterHold: boolean;
+    }>;
+    /** Tracked ports this poll found changed DURING ITS OWN READ - the state
+     *  the row already held, and an ifLastChange dated at or after this
+     *  poll's sysUpTime read (linkchange.ts). `held`: nothing was concluded
+     *  or stored for the port, and the next poll judges it; false when the
+     *  last poll had found it so already and this one judged it as it
+     *  stands. The caller keeps the list and hands it to the device's next
+     *  poll - a port is held for one poll, never two running. */
+    linkMidRead: Array<{ id: string; held: boolean }>;
     sysName: string | null;
     sysDescr: string | null;
     sysLocation: string | null;
@@ -95,9 +136,20 @@ export interface PollResult {
      *  for the log ("the sensor readings (12 of 800)"); empty when none. The
      *  poll itself stands - its interfaces were read before them. */
     cutShort: string[];
+    /** Slice 76: some watched sensor was not read on this poll - the
+     *  deadline ended the sensor pass before it, or the pass failed on
+     *  something other than our own database. The caller counts a blank
+     *  poll for each one this poll did not write (OPS.countUnreadSensors);
+     *  false on every ordinary poll, which then runs no statement for it. */
+    sensorsUnread: boolean;
     /** Beta list S6: new interfaces this poll did not add, because the device
      *  is at CONFIG.maxInterfacesPerDevice. */
     capRefused: number;
+    /** Why the one walk across the status columns was not enough for this
+     *  device, when it was not and the columns were read one at a time
+     *  instead (settleIfStatus); null on every ordinary poll. Named so the
+     *  collector can say which agent needs it. */
+    statusFallback: string | null;
     error: string | null;
     /** store (2026-10-06): the poll failed on OUR database, not on the
      *  device - the caller must not count it against the device. */
@@ -157,7 +209,7 @@ function boundedWalk(session: ReturnType<typeof createSession>, oid: string, ms:
 export async function readIdentity(
     session: ReturnType<typeof createSession>, sysDescr: string | null,
 ): Promise<IdentityRead> {
-    const out: IdentityRead = { sysObjectId: null, osVersion: null, hwModel: null, fwVersion: null, fwUpgrade: null };
+    const out: IdentityRead = { ...NO_IDENTITY };
     const so = await get(session, [SYS.sysObjectID]);
     out.sysObjectId = asString(so.get(SYS.sysObjectID) ?? null);
     const fam = familyOf(out.sysObjectId);
@@ -165,29 +217,121 @@ export async function readIdentity(
         try { return await get(session, oids) as Map<string, unknown>; } catch { return new Map(); }
     };
     const str = (m: Map<string, unknown>, oid: string): string | null => cleanModel(asString((m.get(oid) ?? null) as never));
+    const ser = (m: Map<string, unknown>, oid: string): string | null => cleanSerial(asString((m.get(oid) ?? null) as never));
     const I = IDENT_OIDS;
     if (fam === 'routeros') {
-        const g = await read([I.mikrotikVersion, I.mikrotikFirmware, I.mikrotikFirmwareUpgrade, I.mikrotikBoard, I.mikrotikBoardAlt]);
+        const g = await read([I.mikrotikVersion, I.mikrotikFirmware, I.mikrotikFirmwareUpgrade, I.mikrotikBoard, I.mikrotikBoardAlt,
+            I.mikrotikSerial]);
+        out.serial = ser(g, I.mikrotikSerial);
         out.osVersion = str(g, I.mikrotikVersion);
         out.fwVersion = str(g, I.mikrotikFirmware);
         out.fwUpgrade = str(g, I.mikrotikFirmwareUpgrade);
         out.hwModel = str(g, I.mikrotikBoard) ?? str(g, I.mikrotikBoardAlt) ?? routerosBoardFromDescr(sysDescr);
     } else if (fam === 'apc') {
-        const g = await read([I.apcUpsModel, I.apcUpsSku, I.apcPduModel]);
+        const g = await read([I.apcUpsModel, I.apcUpsSku, I.apcPduModel, I.apcUpsSerial, I.apcPduSerial, I.apcPduSerialOld]);
         out.hwModel = apcModel(str(g, I.apcUpsModel), str(g, I.apcUpsSku), str(g, I.apcPduModel));
+        out.serial = ser(g, I.apcUpsSerial) ?? ser(g, I.apcPduSerial) ?? ser(g, I.apcPduSerialOld);
     } else if (fam === 'unifi') {
         const g = await read([I.unifiModel]);
         out.hwModel = str(g, I.unifiModel) ?? unifiModelFromDescr(sysDescr);
     } else if (fam === null) {
-        const g = await read([I.qnapModel]);
+        // Aricent's ISS (QNAP's QSW switches): only an ISS tree answers
+        // either. The model is the stack's switch name; the version is the
+        // stack's own firmware, taken only where the model answered.
+        const g = await read([I.qnapModel, I.issFirmware]);
         out.hwModel = str(g, I.qnapModel);
+        if (out.hwModel !== null) out.osVersion = str(g, I.issFirmware);
     }
     if (out.hwModel === null && wantsEntityModel(fam)) {
         const models = await boundedWalk(session, I.entPhysicalModelName, 5_000);
         const names = models.size > 0 ? null : await boundedWalk(session, I.entPhysicalName, 5_000);
         out.hwModel = pickEntityModel(models, names);
     }
+    // THE SERIAL, where only ENTITY-MIB can have it (slice 78): its serial
+    // column, and the class column only when that answered - an agent with
+    // no table costs one request, and one that hangs on it costs the same
+    // bound the model's walk does.
+    if (out.serial === null && wantsEntitySerial(fam)) {
+        const serials = await boundedWalk(session, I.entPhysicalSerialNum, 5_000);
+        if (serials.size > 0) {
+            out.serial = pickEntitySerials(serials, await boundedWalk(session, I.entPhysicalClass, 5_000));
+        }
+    }
     return out;
+}
+
+/** No port was found changed during the last poll's read. */
+const NO_PORTS: ReadonlyMap<string, boolean> = new Map();
+
+type StatusMaps = [Map<string, SnmpValue>, Map<string, SnmpValue>, Map<string, SnmpValue>];
+
+/** What the one walk across the status columns came back with: its three
+ *  maps (admin, oper, lastChange), or the error it ended in. */
+export type StatusTry = { maps: StatusMaps } | { error: Error };
+
+/**
+ * The one walk across ifAdminStatus, ifOperStatus and ifLastChange, as a
+ * result rather than a rejection: it runs beside the other walks, and its
+ * failure must not fail them - settleIfStatus decides what it means.
+ */
+export function tryIfStatusWalk(session: ReturnType<typeof createSession>): Promise<StatusTry> {
+    return walkColumns(session, IF_STATUS_WALK.entry, [...IF_STATUS_WALK.columns]).then(
+        (maps) => ({ maps: maps as StatusMaps }),
+        (error: Error) => ({ error }));
+}
+
+/**
+ * THE STATUS COLUMNS, SETTLED. The one walk is the read; this is what
+ * happens when it was not enough.
+ *
+ * Every agent already answers a GetBulk that crosses from one column into
+ * the next - each single-column walk ends by doing exactly that - so the one
+ * walk asks nothing new of an agent except a larger reply (walkColumns says
+ * how large, and why no larger). An agent, or a path to one, that cannot
+ * deliver that reply would otherwise have every port read "unknown", or the
+ * whole poll fail, on every poll. So when the one walk FAILED, or answered
+ * for fewer interfaces than the device has, the three columns are read one
+ * walk each (walkStatusSingly) - on that device, for that poll - and the
+ * reason is handed back for the log when the single walks did read more.
+ * If they fail too the poll fails, as it always did: a device that is down
+ * is down by either read.
+ */
+export async function settleIfStatus(
+    session: ReturnType<typeof createSession>, interfaces: number, tried: StatusTry,
+): Promise<{ admin: Map<string, SnmpValue>; oper: Map<string, SnmpValue>; lastChange: Map<string, SnmpValue>; fallback: string | null }> {
+    const got = 'maps' in tried ? tried.maps : null;
+    // The error's first clause: translate() appends a paragraph about wrong
+    // communities to a timeout, which is advice for a device that answers
+    // nothing - this one answers everything else.
+    const short = got === null ? `it failed (${(tried as { error: Error }).error.message.split(' - ')[0]})`
+        : got[0].size < interfaces || got[1].size < interfaces
+            ? `it answered for ${Math.min(got[0].size, got[1].size)} of ${interfaces} interfaces`
+            : null;
+    if (got !== null && short === null) return { admin: got[0], oper: got[1], lastChange: got[2], fallback: null };
+    const [admin, oper, lastChange] = await walkStatusSingly(session);
+    // Said only when the single walks read MORE: an agent that simply serves
+    // a status for fewer rows than it lists is not a failure of the one walk.
+    const better = got === null || admin.size > got[0].size || oper.size > got[1].size;
+    return { admin, oper, lastChange, fallback: better ? short : null };
+}
+
+/**
+ * THE STATUS COLUMNS ONE WALK EACH, AND ONE AFTER ANOTHER - in the order the
+ * one walk reads them: every port's admin status, then its state, then its
+ * last change. Not three in flight together, as they were. The link
+ * judgement holds a port whose ifLastChange says it changed during the
+ * poll's own read, on the ground that the port's state was read BEFORE that
+ * value (linkchange.ts, "a change during the read"). Three walks at once
+ * read a port's two in either order, and the other order is the same defect
+ * with nothing to see it by: a change with no time, then a bounce that never
+ * happened. A device read this way is rare - the one walk was not enough
+ * for it - and pays two more turns of a short walk.
+ */
+export async function walkStatusSingly(session: ReturnType<typeof createSession>): Promise<StatusMaps> {
+    const admin = await walk(session, IF.ifAdminStatus);
+    const oper = await walk(session, IF.ifOperStatus);
+    const lastChange = await walk(session, IF.ifLastChange);
+    return [admin, oper, lastChange];
 }
 
 /** Whose failure a thrown poll error is: the device's (by SNMP's own kind),
@@ -214,6 +358,9 @@ export async function pollDevice(
         sys_object_id?: string | null;
         os_version?: string | null;
         identity_ts?: Date | null;
+        /** Slice 78: the last attempt at the serial; null means it was
+         *  never asked for, and this poll reads the identity for it. */
+        serial_ts?: Date | null;
         /** The OS words the last good poll stored: a description that moves
          *  is an upgrade, and reads the identity (wantsIdentityRead). */
         os_summary?: string | null;
@@ -226,6 +373,21 @@ export async function pollDevice(
      * has no business knowing the schedule.
      */
     wantInventory = false,
+    /**
+     * Read the status columns one walk each, without trying the one walk
+     * across them first. The caller's memory, not this function's: a device
+     * whose one walk was not enough is not asked it again on every poll
+     * (settleIfStatus pays a timeout to find that out), only about daily.
+     */
+    singleStatusWalks = false,
+    /**
+     * The ports this device's LAST poll found changed during its own read
+     * (that poll's result.linkMidRead), and whether it held each. The
+     * caller's memory again: one poll cannot know what the one before it
+     * left unjudged. Empty when the caller has none - after a restart, say -
+     * and the only cost is that such a port may be held one poll more.
+     */
+    linkMidReadLast: ReadonlyMap<string, boolean> = NO_PORTS,
 ): Promise<PollResult> {
     const t0 = performance.now();
     const target: Target = {
@@ -246,9 +408,10 @@ export async function pollDevice(
     const sensorReadings: SensorReading[] = [];
     const result: PollResult = {
         ok: false, summary: null, deviceId: device.id, rttMs: 0, samples: [], counters: [], lastValues: [],
-        discovered: 0, speedConvictions: [], rekeyed: [], sysName: null, sysDescr: null, sysLocation: null,
+        discovered: 0, speedConvictions: [], rekeyed: [], linkChanges: [], portChanges: [], linkMidRead: [], sysName: null, sysDescr: null, sysLocation: null,
         cpuModel: null, uptimeS: null, restart: { kind: 'unknown' }, cpuCores: null, ramKb: null, stencil: null,
-        inventoryTried: false, identity: null, osSummary: null, cutShort: [], capRefused: 0,
+        inventoryTried: false, identity: null, osSummary: null, cutShort: [], sensorsUnread: false, capRefused: 0,
+        statusFallback: null,
         error: null, errorKind: null,
     };
 
@@ -279,6 +442,10 @@ export async function pollDevice(
         result.sysDescr = asString(sys.get(SYS.sysDescr) ?? null);
         result.sysLocation = asString(sys.get(SYS.sysLocation) ?? null);
         const ticks = asNumber(sys.get(SYS.sysUpTime) ?? null);
+        // When sysUpTime was read, on this box's clock: ifLastChange is
+        // sysUpTime at a port's last change, so this instant less the
+        // difference of the two is when the port changed (linkchange.ts).
+        const sysReadMs = Date.now();
         result.uptimeS = ticks === null || ticks < 0 ? null : Math.round(ticks / 100);
         // Slice 62: judged here, before any counter is read, because a
         // restart changes what this poll's deltas mean. The age is the
@@ -296,32 +463,63 @@ export async function pollDevice(
         // queue and cost a constant timeout-plus-retry on every MikroTik
         // poll - the fleet's "slow switches" were this line. Measurements in
         // walkMany's comment.
-        const [names, descrs, types, aliases, highSpeed, speed, admin, oper,
-            inOct, outOct, inErr, outErr, inDisc, outDisc,
-            inOct32, outOct32] = await walkMany(session, [
+        //
+        // THE STATUS COLUMNS, IN ONE WALK (2026-11-10). ifAdminStatus,
+        // ifOperStatus and ifLastChange are columns 7, 8 and 9 of ifTable,
+        // side by side in every agent's tree, so one walk across the three
+        // (walkColumns) replaces three walks and pays for finding the end
+        // once. It shares the bound below with the single walks. Reading
+        // ifLastChange as a seventeenth walk of its own cost the poll 6.5%
+        // at 30,000 entities; this is how that was paid for
+        // (SLICE-LINK-BOUNCE-PLAN.md).
+        //
+        // A device the caller knows the one walk is not enough for has the
+        // three read one walk each instead - one after another, in the same
+        // order (walkStatusSingly), as one conversation under the same bound.
+        let statusTry: StatusTry = { error: new Error('not asked') };
+        let singles = null as StatusMaps | null;
+        const [names, descrs, types, aliases, highSpeed, speed,
+            inOct, outOct, inErr, outErr, inDisc, outDisc] = await walkMany(session, [
             IFX.ifName,
             IF.ifDescr,
             IF.ifType,
             IFX.ifAlias,
             IFX.ifHighSpeed,
             IF.ifSpeed,
-            IF.ifAdminStatus,
-            IF.ifOperStatus,
             IFX.ifHCInOctets,
             IFX.ifHCOutOctets,
             IF.ifInErrors,
             IF.ifOutErrors,
             IF.ifInDiscards,
             IF.ifOutDiscards,
-            // Slice 28: the Counter32 octets, walked ALWAYS. Walking them
-            // only on demand would need per-device capability state the poll
-            // does not have at walk time, and two more bounded walks cost
-            // milliseconds against a 30s interval - while an agent with no
-            // ifHC at all (the operator's Windows Server DCs) is invisible
-            // without them, forever.
-            IF.ifInOctets,
-            IF.ifOutOctets,
-        ]);
+        ], undefined, [singleStatusWalks
+            ? async (): Promise<void> => { singles = await walkStatusSingly(session); }
+            : async (): Promise<void> => { statusTry = await tryIfStatusWalk(session); }]);
+        // admin and oper as ever; lastChange is the port's last change of
+        // state, so one between two polls is seen (linkchange.ts). An agent
+        // that does not serve it leaves that Map empty. When the one walk
+        // was not enough, settleIfStatus reads the columns singly and says
+        // why (statusFallback).
+        const { admin, oper, lastChange, fallback } = singles !== null
+            ? { admin: singles[0], oper: singles[1], lastChange: singles[2], fallback: null }
+            : await settleIfStatus(session, types.size, statusTry);
+        result.statusFallback = fallback;
+
+        // THE 32-BIT OCTET COUNTERS, ONLY WHEN SOMETHING NEEDS THEM
+        // (2026-11-10). Slice 28 walked both columns on every device,
+        // always: an agent with no ifHC at all (the operator's Windows
+        // Server DCs) is invisible without them, and the poll could not
+        // know before walking who that was. It does not have to know
+        // before - the 64-bit walks above have just said it. So this is a
+        // second, short round, made only when some interface the agent
+        // lists answered neither 64-bit counter (counters.ts needsOctets32,
+        // the same test as hasHc below). Everything else is spared two
+        // walks of sixteen; a device that needs them is read as it always
+        // was, a round later. Empty maps are never looked at: the loop
+        // reads these only where hasHc is false.
+        const [inOct32, outOct32] = needsOctets32(types.keys(), inOct, outOct)
+            ? await walkMany(session, [IF.ifInOctets, IF.ifOutOctets])
+            : [new Map<string, SnmpValue>(), new Map<string, SnmpValue>()];
 
         // The response time is the conversation up to here: identification and
         // the interface walks. The optional reads after the interface loop are
@@ -333,6 +531,9 @@ export async function pollDevice(
         const existing = await OPS.entitiesForDevice(device.id);
         if (!existing.ok) throw storeRefusal('entitiesForDevice', existing);
         const byIndex = new Map(existing.rows.map((r) => [r.snmp_index ?? '', r]));
+        // Rows this poll created or moved to another index: their stored
+        // ifLastChange is another port's, or none (linkchange.ts, "fresh").
+        const freshRows = new Set<string>();
         // Every interface row the device has, parked ones too: the cap counts rows.
         let ifCount = existing.rows.length;
 
@@ -373,7 +574,10 @@ export async function pollDevice(
                 const r = await OPS.parkEntity(p.id);
                 if (r.ok && r.rows.length > 0) {
                     if (byIndex.get(p.fromIdx)?.id === p.id) byIndex.delete(p.fromIdx);
-                    result.rekeyed.push(`${p.name}: ifIndex ${p.fromIdx} freed - its adapter is no longer there, and renaming the row to the new arrival would splice two histories`);
+                    // A row parked to make way for its own move is told by
+                    // the move's line below, not here (rekey.ts parkLine).
+                    const line = parkLine(plan, p);
+                    if (line !== null) result.rekeyed.push(line);
                 }
             }
             for (const m of plan.moves) {
@@ -387,6 +591,7 @@ export async function pollDevice(
                 if (r.ok && r.rows.length > 0 && row) {
                     if (m.fromIdx !== null && byIndex.get(m.fromIdx)?.id === m.id) byIndex.delete(m.fromIdx);
                     byIndex.set(m.toIdx, { ...row, snmp_index: m.toIdx });
+                    freshRows.add(m.id);
                     result.rekeyed.push(`${m.name}: ifIndex ${m.fromIdx ?? '(parked)'} -> ${m.toIdx} (history kept)`);
                 } else {
                     // The target index was taken between plan and write, or
@@ -475,6 +680,7 @@ export async function pollDevice(
                 if (!created.ok || created.rows.length === 0) continue;
                 result.discovered++;
                 ifCount++;
+                freshRows.add(created.rows[0]?.id as string);
                 row = {
                     id: created.rows[0]?.id as string, snmp_index: idx, name,
                     code: created.rows[0]?.code ?? code,
@@ -482,7 +688,8 @@ export async function pollDevice(
                     speed_untrusted: false, speed_override_bps: null,
                     tracked: defaultTracked(ifType, name, descr, null),
                     hc_missing: false,
-                    admin_status: null, oper_status: null,
+                    admin_status: null, oper_status: null, lc_ticks: null, lc_ts: null,
+                    speed_up_bps: null, speed_was_bps: null,
                     lv_ts: null, lv_stale_since: null,
                     prev_ts: null, prev_c0: null, prev_c1: null,
                     prev_c2: null, prev_c3: null, prev_c4: null, prev_c5: null,
@@ -514,6 +721,69 @@ export async function pollDevice(
                 // cycle. Steady-state rate ~0; worst case bounded by how
                 // much of the fleet an operator re-labels at once.
                 await OPS.refreshEntity(row.id, name, descr, alias, speedBps, adminStatus, operStatus);
+            }
+
+            // WHAT THE PORT WAS (portchange.ts): its speed, description and
+            // name, judged against the row as the last poll left it - the
+            // values compared above, before they are gone. Tracked ports
+            // only, and never a row this poll created or moved. Nothing is
+            // pushed on a quiet poll, so nothing is written.
+            {
+                const pv = judgePortChange(
+                    { name: row.name, alias: row.alias, speed_bps: row.speed_bps, oper_status: row.oper_status,
+                        speed_up_bps: row.speed_up_bps, speed_was_bps: row.speed_was_bps },
+                    { name, alias, speedBps, operStatus },
+                    { tracked: row.tracked, fresh: freshRows.has(row.id) });
+                if (pv.events.length > 0 || pv.was !== undefined) {
+                    result.portChanges.push({ id: row.id, name, ...pv });
+                }
+            }
+
+            // DID IT CHANGE BETWEEN THE POLLS (linkchange.ts)? Judged against
+            // the row as the last poll left it - the statuses compared above
+            // are that poll's. Tracked ports only: an untracked one keeps no
+            // history, and takes its first reading the poll after someone
+            // tracks it - the statements that write `tracked` clear the
+            // stored value, because this guard leaves it as old as the day
+            // the port was untracked while the state beside it stays
+            // current (ops.ts setEntitiesTrackedByCode; 2026-11-17, one
+            // bounce on record that never happened).
+            // Nothing is pushed on a quiet poll, so nothing is
+            // written (the collector's one statement per device, only when
+            // this list has rows). A port whose value says it changed DURING
+            // this poll's read, with the state the row held, is not judged
+            // by this poll at all: its state was read before its value, and
+            // the next poll reads both after the change (linkMidRead).
+            if (row.tracked) {
+                const lcNow = asNumber(lastChange.get(idx) ?? null);
+                const heldLast = linkMidReadLast.get(row.id);
+                const verdict = judgeLinkChange({
+                    storedTicks: row.lc_ticks === null ? null : Number(row.lc_ticks),
+                    nowTicks: lcNow, upTicks: ticks,
+                    prevOper: row.oper_status, nowOper: operStatus,
+                    prevAdmin: row.admin_status, nowAdmin: adminStatus,
+                    restart: result.restart.kind,
+                    uptimeFell: result.restart.kind !== 'wrapped' && device.uptime_s != null
+                        && result.uptimeS !== null && result.uptimeS < device.uptime_s,
+                    fresh: freshRows.has(row.id),
+                    storedAtMs: row.lc_ts?.getTime() ?? null,
+                    readMs: sysReadMs,
+                    lastReadMs: row.lv_ts?.getTime() ?? null,
+                    midReadLast: heldLast !== undefined,
+                });
+                if (verdict.midRead) result.linkMidRead.push({ id: row.id, held: verdict.event === null });
+                if (verdict.store !== undefined || verdict.event !== null) {
+                    const ago = verdict.event?.agoS ?? null;
+                    result.linkChanges.push({
+                        id: row.id, name, ticks: verdict.store ?? null, upTicks: ticks,
+                        lcTs: verdict.at == null ? null : new Date(verdict.at),
+                        event: verdict.event === null ? null : {
+                            ...verdict.event,
+                            changeTs: ago === null ? null : new Date(sysReadMs - ago * 1000),
+                        },
+                        afterHold: heldLast === true && verdict.event !== null,
+                    });
+                }
             }
 
             // THE 32-BIT FALLBACK (slice 28), decided PER INTERFACE: one
@@ -596,9 +866,16 @@ export async function pollDevice(
             // fallback path hands speed-trust NO rates - utilization still
             // computes against the claim, but the claim cannot be convicted
             // by evidence this weak.
+            //
+            // THE CLAIM IS THE ONE THIS POLL READ, and a poll that reads a
+            // NEW one convicts nothing (2026-11-22; speedtrust.ts has the
+            // case). This judged against the row - the last poll's speed -
+            // and wrote its mark after refreshEntity, above, had already
+            // given the row the new speed and lifted the old conviction.
+            const speedChangedNow = speedBps !== row.speed_bps;
             const trust = speedTrust({
-                advertisedBps: row.speed_bps, overrideBps: row.speed_override_bps,
-                untrusted: row.speed_untrusted,
+                advertisedBps: speedBps, overrideBps: row.speed_override_bps,
+                untrusted: row.speed_untrusted, changedNow: speedChangedNow,
                 inBps: hasHc ? v[0] ?? null : null,
                 outBps: hasHc ? v[1] ?? null : null,
             });
@@ -607,7 +884,7 @@ export async function pollDevice(
                 // flag stops it recurring - so steady-state rate is zero.
                 await OPS.markSpeedUntrusted(row.id);
                 result.speedConvictions.push(`${name}: measured ${Math.round(trust.worstBps / 1e6)} Mbps `
-                    + `exceeds advertised ${Math.round((row.speed_bps ?? 0) / 1e6)} Mbps - speed marked `
+                    + `exceeds advertised ${Math.round((speedBps ?? 0) / 1e6)} Mbps - speed marked `
                     + 'untrusted, utilization suspended (set a speed override to restore it)');
             }
 
@@ -634,7 +911,7 @@ export async function pollDevice(
                 inBps: v[0] ?? null, outBps: v[1] ?? null, inErrs: v[2] ?? null, outErrs: v[3] ?? null,
                 trustedSpeedBps: row.speed_override_bps !== null && row.speed_override_bps > 0
                     ? row.speed_override_bps
-                    : (row.speed_untrusted || trust.convictNow) ? null : row.speed_bps,
+                    : ((row.speed_untrusted && !speedChangedNow) || trust.convictNow) ? null : speedBps,
             });
             result.counters.push({ id: row.id, ts: now, c });
             // stale is PRESENT-WHEN-TRUE, and this list is its FRESH half:
@@ -675,7 +952,7 @@ export async function pollDevice(
         // only itself. A read the deadline ended is stamped like one the
         // agent refused - asked again tomorrow, not on every poll.
         const wantIdentity = wantsIdentityRead({
-            inventory: wantInventory, neverRead: device.identity_ts == null,
+            inventory: wantInventory, neverRead: device.identity_ts == null || device.serial_ts == null,
             restarted: result.restart.kind === 'restarted', storedOs: device.os_summary,
             osNow: osText(device.sys_object_id ?? null, result.sysDescr, device.os_version ?? null),
         });
@@ -686,9 +963,7 @@ export async function pollDevice(
                 // An agent that refuses the tree is the normal case for most
                 // of it; identity_ts is stamped regardless (the write), so
                 // it is asked again tomorrow, not every poll.
-                result.identity = {
-                    sysObjectId: null, osVersion: null, hwModel: null, fwVersion: null, fwUpgrade: null,
-                };
+                result.identity = { ...NO_IDENTITY };
             }
         }
         if (wantIdentity && late()) result.cutShort.push('the identity read');
@@ -736,10 +1011,11 @@ export async function pollDevice(
                 if (idx !== undefined) {
                     const d = await get(session, [`${HR.hrDeviceDescr}.${idx}`]);
                     const raw = asString(d.get(`${HR.hrDeviceDescr}.${idx}`) ?? null);
-                    // "GenuineIntel: Intel(R) N150" - the vendor prefix is
-                    // noise for every purpose this string has.
-                    result.cpuModel = raw === null ? null
-                        : raw.replace(/^[A-Za-z]+Intel:\s*|^AuthenticAMD:\s*/, '').trim() || null;
+                    // A name, '' for an agent that answered and named
+                    // none ("Unknown Processor Type"), or null for no
+                    // answer - identity.ts processorName says which and
+                    // what the store does with each.
+                    result.cpuModel = processorName(raw);
                 }
             } catch {
                 // Silent by design: an agent without HOST-RESOURCES is the
@@ -891,12 +1167,16 @@ export async function pollDevice(
             const sensors = late() ? null : await OPS.sensorsForDevice(device.id);
             if (sensors === null) {
                 result.cutShort.push('the sensor readings');
+                // Not one was asked: each watched sensor has a blank poll.
+                result.sensorsUnread = true;
             } else if (sensors.ok && sensors.rows.length > 0) {
                 const oidSet = new Set<string>();
                 for (const s of sensors.rows) {
                     const x = s.extra;
                     for (const o of x.oids ?? []) oidSet.add(o);
-                    for (const o of [x.valueOid, x.usedOid, x.freeOid, x.sizeOid]) {
+                    // A disk's unit beside its counts: the agent can change
+                    // it between polls (hrUnitsOid says why).
+                    for (const o of [x.valueOid, x.usedOid, x.freeOid, x.sizeOid, hrUnitsOid(x)]) {
                         if (o !== undefined) oidSet.add(o);
                     }
                 }
@@ -952,7 +1232,9 @@ export async function pollDevice(
                 let read = 0;
                 for (const s of sensors.rows) {
                     const x = s.extra;
-                    const its = [...(x.oids ?? []), x.valueOid, x.usedOid, x.freeOid, x.sizeOid];
+                    // The unit too: counts read without it would be read
+                    // with the unit kept from discovery.
+                    const its = [...(x.oids ?? []), x.valueOid, x.usedOid, x.freeOid, x.sizeOid, hrUnitsOid(x)];
                     if (its.some((o) => o !== undefined && !asked.has(o))) continue;
                     read++;
                     const smp = sensorSample(s.kind, s.extra,
@@ -968,9 +1250,19 @@ export async function pollDevice(
                 }
                 if (read < sensors.rows.length) {
                     result.cutShort.push(`the sensor readings (${read} of ${sensors.rows.length} read)`);
+                    result.sensorsUnread = true;
                 }
             }
-        } catch { /* a failed sensor pass costs one cycle of readings, nothing else */ }
+        } catch (err) {
+            // A failed sensor pass costs one cycle of readings - and, since
+            // slice 76, one blank poll for each watched sensor it did not
+            // write, so a pass that fails on every poll is told about in
+            // the end rather than freezing its sensors' rules for good. Not
+            // when it failed on OUR database (the lane threw): that says
+            // nothing about the device's sensors, as a poll that failed
+            // there is not counted against the device.
+            if (pollErrorKind(err) !== 'store') result.sensorsUnread = true;
+        }
 
         result.ok = true;
         result.summary = summarizeReadings(ifReadings, sensorReadings);

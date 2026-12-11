@@ -84,30 +84,42 @@ is what it serves ("Network", "Servers", "Point of sale").
 
 ## 7. Be told
 
-Channels are set in `/etc/rscanvas/rscanvas.env`, followed by
+How a message leaves is set in `/etc/rscanvas/rscanvas.env`, followed by
 `sudo systemctl restart rscanvas`. Any of the three, or all:
 
-    # email: on once host, from and at least one recipient are set
+    # email: a relay and a From
     ALERT_SMTP_HOST=smtp.example.net
     ALERT_SMTP_PORT=587
     ALERT_SMTP_MODE=starttls        # tls for port 465; none for a plain LAN relay
     ALERT_SMTP_USER=rscanvas@example.net
     ALERT_SMTP_PASSWORD=...
     ALERT_SMTP_FROM=rscanvas@example.net
-    ALERT_SMTP_TO=noc@example.net,oncall@example.net
 
     # ntfy
     ALERT_NTFY_SERVER=https://ntfy.sh
-    ALERT_NTFY_TOPIC=your-topic
-    ALERT_NTFY_TOKEN=...            # if the topic needs one
+    ALERT_NTFY_TOKEN=...            # if the server needs one
 
     # syslog, to a collector of yours
     ALERT_SYSLOG_HOST=10.0.0.20
     ALERT_SYSLOG_PORT=514
 
-System, Health then lists each channel as set, and after the first message
-how it went. A channel with some of its lines missing is called out there as
-half set, since it would otherwise send nothing without a word.
+Who is told is set on the page: **System, Notifications**. *Everyone* is
+where every alert goes - a list of addresses, an ntfy topic, or both - and
+each channel has a Test button beside it. (The same two can be lines in the
+env file instead, `ALERT_SMTP_TO` and `ALERT_NTFY_TOPIC`; one set there is
+shown on the page and left alone.)
+
+A **route** tells one group's own people about that group's alerts: a
+location or an application, *as well as* everyone or *instead of*
+everyone, for every alert or for crit only. With
+"Servers" and "Network" as applications from step 6, a route for each
+sends the server team and the network team their own and nothing else.
+**Who is told about**, on the same section, answers for any one device.
+INSTALL.md section 8 has the rest.
+
+System, Health lists each channel as set, and after the first message
+how it went. A channel with part of what it needs missing is called out
+there as half set, since it would otherwise send nothing without a word.
 
 To see it work without waiting for a fault: **System, Syslog and trap alert
 rules**, add a rule named "test" matching `rscanvas test`, from syslog,
@@ -124,9 +136,15 @@ it clears a minute later. Delete the rule when you are done.
 Point your devices' syslog and SNMP traps at the box: UDP 514 and 162 (5514
 and 15162 with `--high-ports`). **Logs** searches them; the `?` beside the
 search box lists the words it understands (`host:`, `ip:`, `sev:`, `proto:trap`
-and the rest). Nothing in a log alerts until a rule says so (step 7's form):
-a rule hears every sender unless it is limited to one device, location or
-application.
+and the rest). The bars over the results are how many messages matched, by
+time: a burst stands out without reading for it, and a click on a bar, or a
+drag across several, searches just that time. A device that logs shows how
+much on its own page, under Log lines. Nothing in a log alerts until
+a rule says so (step 7's form): a rule hears every sender unless it is
+limited to one device, location or application. How MUCH a device logs can
+alert too, once you give it a level - the log rate alert, in the device's
+settings: a firewall that logs every refused connection will say when it
+is being scanned.
 
 ## 9. Quiet what should be quiet
 

@@ -1,5 +1,1160 @@
 # Changelog
 
+## 0.1.0-beta.2 - 2026-12-10
+
+The second beta: what a season of running the first asked for, all of it
+run on the author's network before it was cut. A daily summary by email;
+a hardware report - model, serial number and firmware - as a page and a
+CSV; what a port was, its speed, description and name, on the day each
+changed, and the link changes that happen between two polls; who is told,
+set in the page, with routes by location or application; how much each
+device logs, and an alert for it; an alerts report that says what the
+maintenance windows held; a warning for a watched sensor that stops giving
+a reading; and under every level, what it would have done over the
+readings kept. Some alerts are now harder to raise by accident: a web or
+TCP check is down on two failed runs in a row, a discard alert also asks
+what share of the traffic was lost, and a response-time alert is held
+across a run that got no answer. The collector's writes no longer wait
+for the drive at each commit - close to half of the drive's writing on a
+30,000-entity fleet, less on a small one - and a moment without the
+database no longer costs the readings being written. Thirty-six fixes
+besides, most of them found by an outside review. The candidate ran its week
+on the author's network with nothing new in its logs; in that week the
+host's own package upgrades restarted PostgreSQL three times and the
+service once, and no reading was lost to any of them. The release differs
+from the candidate only in its version number, comments, test fixtures
+and documents. Built from the public tree on a fresh Linux clone, and a
+beta.1 install upgraded to it in one step.
+
+### Added
+
+- **A daily summary by email.** One plain-text message a day, to its own
+  list. **Now**: the open alerts, the devices not answering, and how
+  RSCanvas itself is - the Health page's problems, or none. **Since the
+  last summary**: how many times anything raised, on how many alerts and
+  devices, and which raised most; how many raises were told by a message,
+  held by a maintenance window, or neither, and which ones a window held;
+  messages delivered and failed by channel; the devices that restarted;
+  what changed. **Ahead**: certificates within thirty days of expiry, or
+  the nearest one. Every list is cut to a few lines and a count, so a
+  morning with a hundred raises still reads in a minute.
+
+  **It is off, with nobody on its list, until an administrator turns it
+  on**: System, Notifications, Daily summary - a time of day, the
+  addresses, and a tick. It is sent at that time in the time zone of the
+  browser that saved it, 07:00 to begin with, and **it covers the time
+  since the last one**: the night just ended is in it, and a late one
+  covers more and says so. **A day with nothing to say is sent too** - a
+  morning without it means the monitor or the mail relay is not well. A
+  send that fails is tried again on the alerts' own curve until midnight,
+  and System, Health says so after three failures. **Send one now** sends
+  the last 24 hours to its list, marked as sent by hand, and leaves the
+  daily one alone; **Preview** shows that message and sends nothing. It
+  leaves by the relay alerts use, and is email only.
+
+- **A hardware report: every device's model, serial number and what it
+  runs, on the page and as a CSV.** On the Reports tab, one row a device:
+  location, application, model, serial number, OS, boot firmware, address,
+  and when the agent's identity last changed; a line of counts over it and
+  one filter box. **The serial number is new.** It is read with the rest
+  of a device's identity - daily, after a restart, and once for every
+  device at the first poll after the upgrade - from the agent's own tree
+  where it has one (MikroTik; an APC UPS or rack PDU), and for network
+  gear with no rule of its own, and Cisco, from ENTITY-MIB's chassis rows:
+  one serial for a switch, one a member for a stack, joined in the one
+  value. A switch that answers a serial for its stack, its chassis, a
+  module and a power supply gives its chassis's; modules, power supplies
+  and optics are not listed.
+
+  **Where the agent gives none, a model and a serial can be typed.** On
+  the author's network the agents name a model for seven devices of
+  forty-one and a serial for three: hosts, a firewall, access points and
+  anything only pinged serve none, and theirs are on a label. So a
+  device's page (Modify) has a box for each. A typed value wins on every
+  page and is marked "typed", with the agent's own on hover where it says
+  something else; blank puts the agent's back. One line of at most eighty
+  characters, refused rather than cut. The right that sets a device's
+  notes sets these (operator and up), and each change is an audit row
+  with what stood before.
+
+  **A serial that changes is recorded** - a unit replaced at the same
+  address, a stack's member swapped: old and new on the device's
+  timeline, and under the change alert where that is turned on. Typing a
+  value is not the device changing, and records nothing there.
+
+  **Everyone signed in reads the report; taking the CSV is operator and
+  up, and each export is an audit row** with the number of rows and the
+  filter. The CSV adds where each value came from, the agent's own beside
+  a typed one, the processor, and when the identity was read. A serial
+  number is in no board's or wall's data, and a test holds that.
+
+- **What a port was: its speed, its description and its name, on the day
+  one changes.** The poll has always known the moment a port's speed,
+  description or name moved - it writes the row only then, the old value in
+  one hand and the new in the other - and kept only the new. Each change of
+  a tracked port is now on its device's timeline, old and new: a speed that
+  dropped from 10 Gb/s to 1 Gb/s, a description put on or taken off, an
+  interface renamed. A speed is judged while the link is up, against the
+  speed the port last ran at: a port that is down reports 0 on some agents
+  and its maximum on others, and a link that goes away at 10G and comes
+  back an hour later at 1G is seen all the same. A renumbering after a
+  restart is not a rename, a port that is not tracked keeps no record, and
+  an agent whose value never settles - a radio's rate - is held to twenty
+  rows a field a port a day.
+
+  **And an alert for a port up slower than it was**, off until turned on -
+  for a port, a device's ports or every port, in the port's gear ("speed
+  drop", Turn on). It is a warning that stands for as long as the port is
+  up below the speed it fell from, and clears when the speed is back, or
+  when the port's speed is set by hand, which says what its speed is. It
+  ships off because it is a rule for uplinks: a desktop asleep holds its
+  link at a tenth of its speed, and that belongs on the timeline, not in
+  anyone's inbox.
+
+- **A link that changes between two polls is recorded, and shown.** A poll
+  reads a port's state at the instant it asks, so a link that drops for
+  three seconds between two polls was a port that never moved: nothing
+  raised, nothing charted. The poll now also reads the interface's own time
+  of its last change (IF-MIB `ifLastChange`, one more column of the walk it
+  already makes) and remembers it. A value that moved since the last poll
+  is a change in between, whatever the two polls saw - the same state at
+  both is a bounce, a different one an ordinary change with its real time
+  rather than "somewhere in the last poll interval", and one where the
+  admin status moved is somebody's doing. Each is written to a record and
+  to the collector's log, for tracked ports only, and a poll where nothing
+  moved writes nothing. It is "at least one change, the last at this time",
+  never a count: the interface keeps only its last. A port just tracked -
+  for the first time, or again after a spell untracked - is read once
+  before anything is concluded from it, so what its link did while nobody
+  was tracking it is neither recorded nor mistaken for a bounce.
+
+  A poll does not read a port in one instant: its state first, the time of
+  its last change a moment later. A port that changes in between is seen
+  with its old state and its new time, which reads as a bounce - and then,
+  a poll later, as a change with no time. So a port whose time says it
+  changed after the poll began to read, in the state it was already in, is
+  left for the next poll, which reads both after the change: one change,
+  with its states and its time, a poll late. A link coming up is never a
+  drop, and a link going down is one drop, not two. It waits one poll and
+  no more, so an agent that always answers "just now" is still recorded.
+
+  The device page shows it three ways. The interface table has a **last
+  change** column - how long ago, the exact time on hover - with the
+  bounces recorded in the last 24 hours beside it. The device's timeline
+  lists each bounce and change with its port. And a port's chart marks its
+  own, which is the one thing its line could not show: both points beside
+  a bounce read "up".
+
+  Where there is no time the column says what is known, never nothing: a
+  blank beside a green "up" reads as "stable". *None since agent start* is
+  an agent that reports no change since it started - the standard's own
+  meaning of zero. *Not reported* is one that does not answer. *Not timed
+  by agent* is one seen to leave a change undated; and a change two polls
+  saw that its agent did not time reads *about* when the poll noticed it.
+  A time is shown only when it can be believed: one that claims to be older
+  than the port's previous reading is recorded as a change, without it.
+
+- **A link-flapping alert, off until you give it a level.** A fifth rule
+  on every tracked port, beside link down, errors, discards and
+  utilization: how many times the link dropped in the last hour. A drop is
+  a bounce between two polls, or a change away from "up" that a poll saw -
+  a port that vanishes for three seconds and one that goes down a minute
+  at a time are the same fault at two speeds - and not a change an admin
+  made. It ships with no level, because how many is too many is the port's
+  owner's to say: one an hour is news on an uplink and nothing on a port a
+  laptop docks on. Set a warn level, a crit level or both from the gear on
+  the interface's row - for that port, every port of the device, or every
+  port everywhere - and it alerts from the next scan; `ALERT_RULES_JSON`'s
+  `ifRules.flap` is the same as a fleet default. Raised at 3 it holds at 2
+  and clears at 1, so a port that drops about as often as its level raises
+  once rather than every time a drop ages out of the hour; at a level of 1
+  it clears when the hour is empty. A device that is down freezes it
+  rather than letting an hour of silence clear it. The count is "at
+  least": an interface keeps only the time of its last change.
+
+- **Who is told, set in the page - and routes.** One email list and one
+  ntfy topic heard every alert, and both were lines in the environment
+  file. System has a new section, **Notifications**, for admins. *Everyone*
+  is the list and topic every alert goes to. A **route** sends one group's
+  alerts to that group's own addresses and ntfy topic: a location, an
+  application or the outside-services alert, told *as well as* everyone or
+  *instead of* everyone, for every alert or for crit only. So the server
+  team can hear the servers and nothing else, the network team the
+  network, and a branch's own people its crits on top of whoever else
+  hears them. An alert takes every route its device's location and
+  application match; one email goes out per alert, To everybody it is for,
+  and one ntfy post per topic. A group alert goes by its group, a
+  room-temperature alert by its location, a syslog or trap alert by the
+  device that sent it (or the rule's own limit, where the sender is not a
+  device), and an alert about RSCanvas itself always goes to everyone.
+  Syslog forwarding still carries every alert.
+
+  Each channel and each route has a **Test** button. **Who is told about**
+  takes a device and answers with its groups, the routes that take it and
+  the addresses and topics that follow, at warn and at crit - worked out
+  by the code that sends. A route whose group no longer names any device
+  says so on its row. Who is told is decided when a message is sent, so a
+  route added, changed or removed applies from the next one; maintenance
+  windows and notify policies are applied first, as before. Alerts held
+  over the sending budget go out as one message for each set of people.
+  A route's ntfy topic that fails is retried on its own, and System,
+  Health names the route. Every change is in the audit log.
+
+  How a message leaves - the relay, the ntfy server, the syslog collector,
+  and their passwords - stays in the environment file, and
+  `ALERT_SMTP_TO` and `ALERT_NTFY_TOPIC` keep working and keep winning:
+  where one is set, the page shows it and leaves it alone. INSTALL.md
+  section 8.
+
+- **Logs shows when the messages came.** A search answered with rows and a
+  total; when they arrived was in each row's time and nowhere else, so a
+  burst - a scan logged refusal by refusal, a tunnel renegotiating, a
+  nightly job - was found by reading. Over the results there are now bars:
+  how many messages matched, by time, for the search on screen. Hover one
+  for its span and count; click it, or drag across several, to search just
+  that time, and **back to the wider window** returns. A bar is as narrow
+  as about 120 of them allow: a second for two minutes, 15 seconds for the
+  quarter hour around an alert, a minute up to two hours, then 5 and 15
+  minutes, an hour, and 3 hours at 14 days. Each starts on the clock in
+  your browser's zone, so a bar of a minute or more, clicked, is a window
+  the page can name; a narrower one searches the minute it falls in.
+  Opening Logs draws the last 24 hours' bars over the newest messages.
+
+  The bars are the count the search already ran, grouped by time: one
+  statement where there was one, so they sum to the total beside them.
+  Where that count is refused or runs out of time there are no bars, and
+  the page now says so - "200 messages shown - counting them ran out of
+  time, so there may be more" - where a missing total used to be silent
+  and read as all there were.
+
+- **How much a device logs, on its page.** RSCanvas now counts the lines
+  each sender sends, minute by minute, as they arrive. A device that has
+  logged in the last 24 hours says so on its page, under **Log lines**:
+  how many were received from its address in the last five minutes, and
+  the last 24 hours as bars - the Logs page's own, so a bar clicked opens
+  Logs on that device at that time. It is counted before anything can be
+  shed in a flood, so it is what the device sent.
+
+  The same counts draw the Logs page's bars where a search has no filter
+  but its window and, at most, a sender's address - the two cases where
+  counting by time cost most over the plain count, and what opening Logs
+  asks for. On the lab box the bars for 55 minutes holding 15 million
+  messages came back in 6 ms, where counting those lines took 777. They
+  are exact, not an estimate: a minute's count is settled only once no
+  line stamped inside it can still be waiting to be written, by the one
+  worker that writes the lines, and the part of a window that is not
+  settled yet, or that began before counting did, is counted from the
+  lines as before.
+
+- **A log-rate alert, off until you give it a level.** A port scan against
+  a firewall is thousands of refused connections logged in a minute; until
+  now every line was kept and nothing said so. A device can now alert on
+  how many lines - syslog and traps together - arrive from its address in
+  five minutes. It ships with no level, because only the device's owner
+  knows what it should be saying: 500 lines in five minutes is a scan on a
+  quiet firewall and an ordinary afternoon on a busy one. Set a warn level,
+  a crit level or both in the device's settings, beside its restart and
+  change alerts - for that device, or for every device - and it alerts
+  from the next scan; `ALERT_RULES_JSON`'s `logRate` is the same as a
+  fleet default. The device's **Log lines** section says which level
+  governs it, and the Thresholds list shows the row.
+
+  Raised at 500 it holds down to 400 and clears under that - 80% of
+  whatever level you set - so a device hovering at its level raises once.
+  A burst raises within two scans of its lines being counted - the count
+  is written every ten seconds - and clears five to six minutes after it
+  ends, plus two scans. It is judged even
+  while the device is down, where link flapping is frozen: a firewall
+  under attack may be the device that has stopped answering SNMP. A muted
+  device raises nothing, and a maintenance window holds it like any other
+  alert of the device's. Devices that share an address share its count, so
+  they raise one alert between them, on the first by name.
+
+  `tools/replay-log-rate.ts` runs the rule over a sender's past lines at a
+  level you give it and lists what would have raised and cleared, for
+  choosing a level before setting one.
+
+- **An alerts report, with what the maintenance windows held.** On
+  Reports, beside availability: every alert that raised over a period -
+  by alert, by device or by kind, noisiest first, on the page or as CSV.
+  For each, how many times it raised; how many of those were **sent** - a
+  delivered message on record, so an install with no notification channel
+  reads as none sent - and how many a maintenance window **held** - raised
+  and cleared inside one, with nobody told; the messages it cost, raises and clears alike, and any
+  that failed; the usual and the longest time from raise to clear; and
+  the days it raised on. A line above the table says the same for the
+  whole period.
+
+  The last column is the **same time of day**: the most nights the alert
+  raised inside one 40-minute stretch of the clock, shown from three
+  nights and marked from five when they are at least half the days it
+  raised on. A backup that stuns a server every night at 03:00 reads
+  "near 03:00 on 24 nights" - and beside it, whether a window is already
+  holding it. The report says when; whether it wants a repeating window is
+  yours to decide.
+
+  What a window held is now written down at the moment it is decided, so
+  a window you cancel when the work finishes early still held what it
+  held. Alerts from before this version carry no such record and are
+  judged by the windows that exist today.
+
+- **Switches built on Aricent's ISS**, the software under QNAP's QSW
+  managed switches and other makers' gear. Such a switch says nothing of
+  itself a rule can use - its object ID is the bare MIB-2 root and its
+  description one word - so until now it was read as its interfaces and a
+  model. It is now known by its own tree answering, and gets its
+  **memory** and its **flash**, each a percentage (the switch gives no
+  sizes, and the card says so), under the usual memory and disk alerts;
+  its **temperature** and its **processor**, both listed but left
+  untracked - the temperature while it reads exactly its own upper limit,
+  which is the limit read back where the stack is wired to no sensor, and
+  the processor because on the switch these were built from it reads 0 or
+  99 and nothing between; and its OS in words - "Aricent ISS (firmware
+  6.7.2)" - in place of the one-word description. A switch
+  already on record gains the words at its first poll and the sensors at
+  its next daily inventory, or at once from Rediscover.
+
+  The version is the stack's own. A QSW walked before and after a
+  firmware update served the same version strings both times: the maker's
+  firmware version is not something these switches say over SNMP, and an
+  update to it does not show as a change (KNOWN-ISSUES).
+
+- **A watched sensor that stops giving a reading raises a warning.** A
+  sensor with no reading cannot be judged, so its alerts freeze where they
+  were - a reading nobody has is not a comfortable number - and until now
+  that was all that happened: the card went blank and nothing was sent. A
+  processor reading lost when an update renumbered an agent's tables, a
+  filesystem that was unmounted, a part that was pulled: each read as
+  quiet. Now a watched sensor that has given no reading for an hour of its
+  device answering raises **no reading**, a warn, and clears when it reads
+  again. It is on for every watched SNMP sensor; a sensor's card has the
+  switch for that one sensor behind its cog. (The rule also answers to a
+  row for a whole device or for everywhere, and to `noReading` in
+  `ALERT_RULES_JSON`; the page makes only the sensor's.) Nothing of a
+  muted device raises, and a device that is down speaks for itself.
+
+  The hour is counted in polls the device answered, not on the clock. A
+  device switched off overnight has not gone ten hours without a reading,
+  and neither has anything while RSCanvas itself was stopped: only a poll
+  that got an answer from the device and none from the sensor counts. That
+  includes a sensor the poll never reached because the poll's deadline
+  ended first. The card says how long - "no reading for 17 min" - from the
+  first poll, with when it will warn.
+
+  An hour, because shorter absences are ordinary: over two weeks of one
+  network a dataset went unread for a quarter hour every night while it
+  was replicated to, a laptop's graphics card for twenty minutes at a time
+  asleep, and a processor for a poll or three after each restart - 43
+  stretches of five polls or more, the longest 26 minutes, none of them a
+  fault. `NO_READING_ALERT_MIN` moves it. What to do is in the message:
+  Rediscover on the device's page re-pins a sensor its agent renumbered,
+  and stops watching one it no longer serves.
+
+- **What a level would have done, said beside the level.** The threshold
+  form on a sensor's card, and the gear on an interface's row for its
+  errors, discards or utilization, now say three things under the boxes:
+  where that reading has been over the raw history kept - nine readings in
+  ten, and the highest, with when; the highest it ever held for as long as
+  an alert needs, above which a level would have stayed silent; and what
+  the levels in the boxes would have done in that time - how many alerts,
+  how many reaching crit, how long open, when the last began. It follows
+  the boxes as they are typed in, so "would 90 have been quiet?" is
+  answered before the level is set. Nothing is applied by it: Set is still
+  the button that sets.
+
+  The count is not an estimate of the rule, it is the rule: the stored
+  readings go through the judgement the alert scan makes and the same
+  raise, hold and clear counters, a scan at a time. The device's own down
+  time freezes it as it does live - by ping from the record of its
+  transitions, by SNMP from the polls that stored nothing - and a device
+  declared transient has its alerts cleared as it leaves. Held against one
+  network's fortnight: of 339 sensors and ports, 21 reached a shipped warn
+  level in some reading; 95 rules were replayed, on those and on 23 ports
+  more. All 19 threshold alerts that really raised in that time were
+  found, and no rule's real count fell outside what the advisor says. What
+  the record cannot settle - a breach that lasted about as long as an
+  alert needs, where it turns on when in each half-minute the scans ran -
+  is replayed at six timings and said as a range: "none to 2 alerts". Two
+  of the 95 rules got one.
+
+  It reads the raw readings, so it reaches back `RAW_RETENTION_DAYS` (14
+  by default) and no further. The read happens when a form is opened -
+  about a third of a second for a fortnight of one sensor on that network,
+  two seconds for eight days of one on a 30,000-entity lab - and is kept
+  for a minute and a half while levels are typed, each of which then
+  answers in hundredths of a second. It is one of the long reads the
+  server rations: a fifth asked for while four are running is told the
+  history is busy, and to ask again.
+  `GET /api/thresholds/history?code=&kind=&warn=&crit=` is the same answer
+  for a script, behind the permission that reads the rules.
+
+  **It answers for link flapping, the log rate and a check's levels too.**
+  None of those is a stored reading's value, so each is replayed from the
+  record it is judged by. A port's link drops, counted over the rule's
+  hour from the link record: "this port's link dropped at least 5 times in
+  the last 12.8 days; the most in any hour was 1". A device's log lines,
+  from the counts kept by the minute: where the last five minutes have
+  sat, the most they held, and what a level would have done. And a
+  check's six levels from its runs - a response time as two slow runs in a
+  row, a certificate's days, a voice test's loss and jitter on the worse
+  direction and its MOS, a bandwidth test's slower direction. A check
+  whose device is not answering its poll is frozen in the replay from when
+  it last answered, as its alerts are frozen live, and the advice says
+  since when. The
+  judgement, the clear band and the counters are the ones every other
+  level is replayed through; what is new is only what a scan would have
+  read. Held against one network's record: seven flapping alerts and three
+  log-rate alerts had really raised under the levels set there, and the
+  replay found each of the ten, begun within half a minute of when it did,
+  and no other.
+
+  The log rate's answer is asked for when its form on the device's page is
+  first touched, not by the page opening; for that rule the route takes
+  `device=` in place of `code=`. A flapping level is replayed over the
+  port's raw readings, which say when it was not being read, so it reaches
+  back as far as they do and not the link record's full month. A minute's
+  count does not say when in the minute its lines came, so a log-rate
+  alert's start can be a minute out (KNOWN-ISSUES).
+
+- **A check's alerts are set on its card.** A check's rules - down,
+  content, response time, certificate; a voice test's no answer, loss,
+  jitter and MOS; a bandwidth test's no answer and rate - have been
+  resolved through the three tiers since checks were added, and the page
+  could only mute one, from an open alert: a level had to be sent to the
+  API by hand, and the bandwidth rate, which ships with none, had nowhere
+  to be given one. A card's actions now have **alerts**: pick the alert,
+  where it applies (this check, every check on the device, every check),
+  type the levels and Set - or Mute, Turn on for a yes/no alert under a
+  wider mute, and Back to the default where something is set. The form
+  says what governs each rule now and where that comes from, and the
+  advisor above sits under its levels. A card with a level of its own or
+  its device's says "alert levels set"; a muted one says so as before.
+
+- **An alert that keeps its hour says so on its page, and offers the
+  window.** A nightly job that takes a device away for two minutes raises
+  its alert, and sends its two messages, every night until somebody
+  notices the pattern and makes a repeating maintenance window. The alerts
+  report can show the pattern; the alert's own page now says it - "It has
+  raised near 03:00 on 6 of the last 7 nights, clearing within 3 min" -
+  from three nights near one time. From five of the last seven it puts the
+  window in front of whoever may make one, filled in: on the alert's
+  device, every day (weekdays, when every one of those nights was one),
+  from the earliest raise rounded down to five minutes until five minutes
+  past the latest clear. **Add repeating window** makes the same window
+  the device's page makes, and nothing is made without that press.
+
+  A window is the device's: it holds everything that device raises in
+  those minutes, and the offer says so. What is not offered is said
+  instead. Where every one of those raises already fell inside a window on
+  record, a window holds it, and the device's windows are named. An alert
+  that names no device has none to put a window on. Something that stays
+  raised for hours - a port down from one in the morning until evening -
+  is a state and not a blip, and the remedy is the alert's own rule: a
+  window is offered only for what is over within two hours. And an alert
+  that raises round the clock keeps no hour at all, however many nights
+  its raises can be found near any one time.
+
+  Replayed over one network's alerts, an evening at a time, it offered two
+  windows in two months, and both were ones its operator went on to make
+  by hand - the same days, the same time, the same length - five days
+  after the offer would first have stood there, and a fortnight after.
+  `GET /api/alert?id=&tz=` carries it as `pattern`, judged in the zone
+  given: the zone a window made from that page is kept in.
+
+### Changed
+
+- **The collector's writes no longer wait for the drive at every commit.**
+  The collector commits about seven small transactions for each device it
+  polls, and each one waited until PostgreSQL had its write-ahead log on
+  the drive - a part-filled block, written again at the next commit.
+  Measured on a fleet of 30,000 entities, by PostgreSQL's own counters:
+  with the wait, 136 flushes a second and 145 GB of log written a day for
+  49 made - three times over; without it 5 flushes a second and 51 GB,
+  the log written once. The drive's own counter had read 221 to 224 GB a
+  day for a fortnight; over the first two hours without the wait it read
+  124. A small install saves less of its writing: on one of 41 devices
+  the flushes at commits fell from 5 a second to none, and the log
+  written again from 3.8 GB a day to 1.1, of some 10 written in all -
+  PostgreSQL's own writer still flushes a part-filled block a few times
+  a second there.
+  PostgreSQL's own writer now
+  flushes that log several times a second, in whole blocks. What it
+  costs: if PostgreSQL crashes or the power fails, the collector's last
+  half second or so of readings may be missing afterwards - with every
+  PostgreSQL process killed under that fleet's load it was 40 ms of
+  them. The database is consistent, and the next poll takes them again.
+  Alerts, notifications, sign-ins, settings, the audit trail and
+  received log lines are written as before, and so is a choice made on a
+  page. `COLLECTOR_SYNC_COMMIT=1` puts the wait back.
+- **The scheduler looks for due devices twice a second, where it looked
+  once.** A poll starts when another finishes, or at the
+  scheduler's own tick, so a poll that came due while nothing else was
+  finishing started up to a second late and its sample was stamped that
+  much off its place in the interval. A busy fleet used to hide it: each
+  poll was held some tens of milliseconds by its own commits, completions
+  overlapped, and something was nearly always finishing. With the commits
+  no longer waiting (above) the tick showed through - on a fleet of
+  30,000 entities 73% of samples came within a quarter second of their
+  interval, where 84 to 90% had - and a small fleet had always waited on
+  it: 33 devices ran a median 480 ms behind their schedule. No value was
+  wrong either way; a rate is worked out over the time actually between
+  two samples. The tick is now 500 ms: on the large fleet 88 to 89% of
+  samples come within the quarter second again, and a small one waits
+  half as long. **Why not shorter: it is not free on a large fleet.** Over like
+  quarter hours the service and PostgreSQL together used 137 to 140% of
+  one processor core at the old tick and 145 to 147% at 500 ms; at 250
+  ms, 153 to 154% for 99.7% of samples within the quarter second. A
+  small fleet pays nothing that shows at any of the three.
+  `POLL_TICK_MS=1000` is the old behaviour, and 250 the tighter one.
+- **An open alert's page says where it clears.** Most levelled alerts
+  clear a little past their level and not at it - a disk three points
+  under, a temperature two degrees, a log rate at four fifths - so that a
+  reading sitting at the line does not clear and raise again. A reading
+  back under its level and still inside that band is held: it counts
+  neither as a breach nor toward the clear, and the page showed "0
+  consecutive normal of 2 needed to clear" beside a value under its level
+  with no word why. The page now has a line for it - "clears: under 87%",
+  the reason, and, while the reading is held, that it is and how far it
+  has to go. It is the alert machine's own two tests, so the page cannot
+  say other than the machine does. Said where the line is not simply the
+  level: a critical alert clears under the warn level, a count at a level
+  of one clears at none, and a kind with no band says nothing new.
+- **From an alert to its rule in one click.** An alert's page has a
+  button that opens its device's page with that alert's own rule form
+  open - a sensor's settings, a port's row with the alert's rule picked,
+  a check's alerts form, the log-rate row - and under it what that level
+  would have done over the sensor's, port's or check's own history. That
+  answer was always there, under the level forms on a device's page, and
+  nothing on an alert's page led to it. For a role that can write alert
+  rules; on a cleared alert too.
+- **A response-time alert is held across a run that got no answer.** A
+  response-time alert needs two slow runs in a row, and a slow run whose
+  run before went unanswered was read as normal: it starts no streak. But
+  to an alert already open, a normal reading counts toward clearing - so
+  one unanswered run in the middle of a slow stretch cleared the alert on
+  the run after it and raised it again on the next: a clear and a raise
+  for a service that had not changed. Such a run now holds. At or over a
+  level, with no answered run before it to make two, it neither raises nor
+  clears; a run in good time still clears whatever came before it, and a
+  streak is still two answered runs. Read out of the rule by the threshold
+  advisor's replay of it - at a level under every run of one check it
+  counted seven alerts in a week, split at that check's unanswered runs -
+  and not seen as a real pair of messages on either network looked at:
+  response-time alerts are rare, and this needs one open across a silence.
+
+- **A discard alert also asks what share of the traffic was lost.** The
+  level is discards a second - warn at 5, crit at 50 - and one number
+  cannot be right for every port. On the author's network a firewall port
+  copying at 2.5 Gbit/s dropped 300 packets a second, one in seven hundred,
+  and was a critical alert; of eleven discard alerts in two months, nine
+  were big transfers losing 0.14% or less. The rate that reaches a level
+  must now also be at least half a percent of what the port moved that way,
+  each direction against its own traffic. It is a second condition, not a
+  second alert: it only takes alerts away, and the two on that record that
+  traffic did not explain (3% and 27% lost) are raised as before. The share
+  is one number in a port's gear, under discards, set for a port, a
+  device's ports or every port like any level; 0 judges a port on its rate
+  alone, as it was, and the gear says what a share would have done over
+  the port's history. The share is worked out from bits, because the poll
+  reads no packet counter: packets are taken as full 1,500-byte frames,
+  the fewest those bits can be, so the share is the largest it can be and
+  the estimate errs toward alerting - except on a jumbo-frame port, where
+  it understates by up to six times. `ALERT_RULES_JSON`'s
+  `ifRules.discardShare` sets the default (`{"warn": 0.5}`); `null` there
+  is the rule as it was. Errors are judged as before.
+
+- **A web or TCP check is down on two failed runs in a row, and a first
+  failure is checked again within half a minute.** One run that fails is a
+  lost packet as often as it is an outage: on the author's network a check
+  of an outside site every five minutes missed one answer in about 4,400
+  runs, and that one was a critical alert for five minutes and two
+  messages. The alert scan saw that single run many times before the next,
+  so "two scans in a row" was passed by one miss. Down is now this run and
+  the run before, both failed - any failure counts, a refusal after a
+  timeout included, and an answer of any kind does not. So that a real
+  outage does not wait a whole interval for its second run, a first failed
+  run is followed by one more thirty seconds after it ended (half the
+  check's interval where that is sooner). That run is an ordinary one,
+  recorded and charted; the check's schedule stays where it was, and a
+  check that stays down gets that one extra run and no more. A real outage
+  is told about half a minute later than before - the timeout once more,
+  and the wait. An answer with the wrong content still alerts from its
+  first run: a wrong page is an answer, not a lost packet. A voice or
+  bandwidth test's own "no answer" is unchanged, and so is the
+  outside-services alert, which counts each outside check by its last run.
+  A check's card shows its last run, so after one miss it reads "no answer
+  in time" for up to half a minute with no alert behind it.
+
+- **The poll reads a port's admin status, its state and its last change in
+  one walk.** The three are neighbouring columns of the interface table, so
+  one walk across them replaces three: fewer requests to every device than
+  a poll made before the last-change column was read at all - 46 where it
+  was 48 for a 52-port switch, 15 where it was 16 for a three-port host.
+  It asks sixteen rows of each column a request, so the reply stays inside
+  one network frame. A device whose agent, or the path to it, does not
+  answer that walk in full is read one column at a time as before - on that
+  device only, for a day before the one walk is tried again - and the
+  collector's log names it and says why.
+- **The 32-bit traffic counters are asked for only where a port needs
+  them.** The poll walked both 32-bit octet columns on every device on
+  every poll, and used them only for a port with no 64-bit counter. They
+  are now a second, short round, made only when some interface the device
+  lists answered no 64-bit counter - decided from the same poll's own
+  64-bit walks, so nothing is remembered and a firmware change that takes
+  the 64-bit counters away, or brings them, is seen by the poll it happens
+  on. A device whose every interface has them is spared two walks of
+  sixteen; one without is read exactly as before. With the one walk above,
+  the interface part of a poll costs 40 requests for a 52-port switch where
+  it cost 48, and 13 for a three-port host where it cost 16.
+
+### Fixed
+
+- **A disk read double, or half, after its agent changed the unit it
+  counts in.** An agent fitting a large filesystem into the table's 32-bit
+  columns picks the unit by the filesystem's size, and works it out again
+  at every refresh: a filesystem whose size crosses a power of two of its
+  units - a ZFS dataset with no quota, whose size is its own used space
+  plus the pool's free space, or a volume grown or shrunk - is answered
+  with its counts doubled and its unit halved, or the other way. The unit
+  was read once, at discovery, and a Rediscover did not read it again, so
+  the used and total sizes read double or half while the percent, and so
+  every disk alert, stayed right. The unit is now asked with the counts on
+  every poll (one more value per disk and memory reading); the one kept
+  from discovery is used only when the agent gives none.
+- **Seven small ones from the same outside review**, each with a test
+  that fails against the code as it was:
+  - A stored credential whose integrity tag had been cut short - to as
+    little as four of its sixteen bytes - still decrypted. Only a whole
+    tag is taken now.
+  - A password record with an empty digest verified every password. Only
+    the application writes that column, always in full, so it took a hand
+    in the database; such a record now verifies nothing.
+  - The log's guard against control characters let the C1 range through
+    (0x80 to 0x9f), in which one character does what ESC [ does to a
+    terminal that reads eight-bit controls.
+  - An ntfy server answering with a redirect was followed, as a GET of
+    wherever it pointed, and that page's 200 was recorded as the message
+    delivered. A redirect is now a failed send, and says so.
+  - Probing a device to add it walked eight columns at once, where
+    polling keeps to `SNMP_WALK_CONCURRENCY` (6) because some agents drop
+    requests past that. The probe keeps to the same bound.
+  - A rule that the ingest thread had disarmed, and that was then
+    deleted, stayed in its count of disarmed rules until a restart.
+  - The page checker that refuses unsafe DOM writes missed three things:
+    a sink on a line after a string holding `//`; a link beginning `//`,
+    which names another host; and `window.open`, `location.assign`,
+    `srcdoc` and two more it did not know. Nothing in the pages was
+    getting through; the one `window.open` there now carries its reason.
+
+- **Rediscover gives each of several agents on one address its own
+  result.** Rediscover probes the devices it is asked about and then
+  looked each one's result up by address alone, so of two devices on one
+  address - told apart by port, as agents behind one NAT address are -
+  each took the first result for that address, and one device's
+  interfaces and sensors were written onto the other. A result now says
+  which port it was asked on, and a device is matched by its address and
+  port. An install with one agent to an address was never affected. Found
+  by an outside review.
+
+- **With TLS on, the plain-HTTP redirect on the web port builds its
+  answer only from a host that is one.** A request in plain HTTP to the
+  TLS port is redirected to https at the same host and path, and both
+  were written into the answer as they came: a Host header that was not
+  a host, an empty one, or a request target naming another host each
+  produced a Location that was nonsense or pointed elsewhere. A malformed
+  or empty Host is now refused, as the web server itself has refused one
+  since 2026-10-01, and the target is reduced to its path and query.
+  Found by an outside review.
+
+- **Four requests that answered "internal error" answer for what they
+  are:** an audit list asked for with a limit that is not a number (the
+  default is used); a list of ping targets holding an address that is not
+  one, or an entry that is not an entry (skipped, by name, like any other
+  bad row - and the rows before it are no longer left added behind an
+  error); an id of digits past what any id can be, in a query or a body
+  (no such id, as a path already answered); and a display link minted
+  for a board that does not exist (no such board). And every reply now
+  says not to guess its content type - the pages, scripts, CSV downloads
+  and metrics did not.
+
+- **The installer's "roles hardened and verified" is now a verification.**
+  The hardening step ends by asking the database four things as the
+  application's own role - can it still insert, does it no longer own
+  its tables, can it no longer create any, can it read every table a
+  backup must lock - and printing the answers. Nothing read them: a line
+  saying "HARDENING DID NOT TAKE" or "pg_dump WILL FAIL ENTIRELY" left
+  the step at success, and the installer printed "roles hardened and
+  verified" under it. A fault among the four, or fewer than four
+  answers, now stops the step and the installer with it, naming the
+  fault. Found by an outside review.
+
+  With it: `--db`, `--user`, `--http-port` and `--dir` are held to their
+  shapes before `--check` uses any of them (a check was the one path
+  where `--db` reached SQL as typed), and a flag that takes a value,
+  given as the last word, says so instead of ending in the shell's own
+  "unbound variable".
+
+- **Two administrators removing each other at the same instant can no
+  longer leave none.** The last administrator cannot be deleted or
+  demoted, and the guard was one statement so that two requests could
+  not slip past each other. They could: each statement locked only the
+  row it changed and read the other administrator from its own snapshot,
+  so two that overlapped each saw the other still there and both went
+  through - no administrator left, and no way back from the page. It
+  took two people in the same few milliseconds; shown on a test database
+  by holding the two at one instant, where both deletes succeeded. The
+  guard now locks the administrators it reads, so the second request
+  waits for the first and then sees what is true. Found by an outside
+  review.
+
+  The same pattern in the log counts' bookkeeping is closed with it: two
+  closes of one minute at one instant both added their lines (fourteen
+  stored for seven, on the test database). One service has one closer,
+  so it took a second instance on the same database to meet it.
+
+- **A service-down alert is no longer cleared by a failing run.** Down
+  needs two failed runs in a row, so one failed run after a good one is
+  not down - and it was counted as a healthy reading, which to an alert
+  already open is a step toward clearing. An outage with one answered
+  request in the middle of it was cleared by the failing run after that
+  request and raised again by the next: a "resolved" sent for a service
+  that was failing as it went out, then a second raise. One failed run is
+  now evidence of neither an outage nor a recovery: nothing raises on it
+  and nothing clears. The response-time rule learned the same on
+  2026-11-22. Found by an outside review, and reproduced through the
+  rule and the alert machine.
+
+- **A reminder that fails on a channel is tried again on it.** With
+  `ALERT_RENOTIFY_H` set, a critical alert still open is told again every
+  so many hours. A reminder that failed on one channel was meant to be
+  retried there; instead the retry asked which channels had delivered
+  since the alert was *raised*, found that every one had - the raise
+  itself, hours earlier - and settled the debt with nothing sent, the
+  clock restarted for another period. The retry now counts from the
+  reminder. Reminders are off unless that setting is given. Found by an
+  outside review.
+
+- **A line break in a syslog sender's host name no longer reaches an
+  alert.** The host of an event alert is the name the sender claimed,
+  and a header split on spaces keeps a line break inside one. It then
+  became the alert's host: an email's subject, a push's title, and a
+  parameter of the line forwarded to a syslog collector, which it broke
+  in two. Control characters in a claimed host are now replaced where
+  the alert is made, and a forwarded line is held to one line whatever
+  it carries. Found by an outside review.
+
+- **A service check's refusal of link-local addresses holds for every
+  way of writing one.** Checks may target the LAN and the monitor itself,
+  and refuse one range: link-local, because that is where a cloud's
+  metadata service lives. An address that carries an IPv4 address was
+  recognised in one spelling, `::ffff:169.254.169.254`; a URL parser
+  hands the same address back as `::ffff:a9fe:a9fe`, so
+  `http://[::ffff:169.254.169.254]/` was accepted as a target and passed
+  again at every run. Only an administrator can add a check, and an
+  install on a LAN has no metadata service to reach; on a cloud host the
+  one refusal was undone by a spelling. An address is now read by its
+  bytes, in the three places that read one by its text: the checks (and
+  their inside-or-outside judgement, which called a hex-spelled loopback
+  address public); the audit and session records, which turned
+  `::ffff:7f00:1` into `7f00:1` and failed the request on it; and the
+  sign-in limiter, which put a hex-spelled IPv4 client in one bucket with
+  every other. Found by an outside review.
+
+- **Signing in while the database is away is not counted as a wrong
+  password.** A sign-in is checked against the store, and when the store
+  refuses or is away the check fails without an answer. Both places that
+  check a password - sign-in, and "current password" when changing your
+  own - ended every such attempt as a failure. Five tries during a
+  database restart, by one person or five, locked the address and the
+  account for a minute, doubling; and each answered "internal error". An
+  attempt nobody could judge now releases its place and counts for
+  nothing, and the answer says the sign-in could not be checked just now.
+  A guess that was looked at counts exactly as before. Found by an
+  outside review.
+
+- **A device whose agent has no system name is added under its address;
+  it was added with no name at all.** A probed device is named for what
+  it calls itself, or by its address when it says nothing. An agent whose
+  system name was never set says the empty string, which is not nothing:
+  the device went into the roster as a blank row with no name to rename
+  it by, and the second such device was refused as a collision with the
+  first. And a system name went in as it came - a line break, three
+  hundred characters - where the same name typed on the add form is
+  refused. What a device calls itself is now tidied as a name is read:
+  control characters and runs of spaces become one space, the ends are
+  trimmed, it is cut to 120 characters, and if nothing is left the
+  address is the name. The probe table, the already-known check and the
+  add all ask the same function, so the name shown is the name stored.
+  Found by an outside review.
+
+  With it: the probe's port must be a whole number from 1 to 65535 (-5,
+  70000 and 161.5 used to go on to the probe, and a forced add could
+  store them), and a poll interval sent to the add is whole seconds from
+  30 to a day.
+
+- **A page opened while the server is away shows the sign-in form and
+  says why; it was blank.** The page's one request helper caught neither
+  a request that could not reach the server nor a reply that was not the
+  server's own - a proxy's error page, a restart mid-answer. If the first
+  request of a page load met either, the sign-in form and the app both
+  stayed hidden until someone reloaded; a sign-in met it with nothing
+  said; the refresh stopped its clock without a word. A review raised it
+  on 2026-09-01 and it was left; an outside one raised it again. A failed
+  request now comes back as every caller already reads one: not ok, with
+  a status and words to show. A refusal for a role's lack of permission
+  keeps the server's reason, which the helper had been throwing away.
+
+- **A wall no longer draws a device that has never answered in green.**
+  A device added and not yet reached has no verdict, and a grid tile
+  showed it as unknown. A drawn board had its own copy of that ladder
+  without the rung, and painted it up - for as long as a day - and the
+  `?only=problems` filter hid it as if it were fine. Both now read one
+  ladder, in the wall's tested half. Found by an outside review.
+
+- **"Re-enter secret" on an SNMPv3 profile now re-enters its passphrases;
+  it stored a community and said it was done.** The button opened a
+  browser prompt asking for "the new community" on every profile and sent
+  the answer as one. On a v3 profile the server stored it in a column
+  that profile never uses, changed neither passphrase, and answered that
+  the secret had been re-entered - and the prompt showed what was typed,
+  where the form beside it does not. The device then failed
+  authentication with the old passphrase still in use. Found by an
+  outside review.
+
+  The button now opens a row under the profile that asks for what that
+  profile has, in password boxes: a community for v1 and v2c; for v3 the
+  auth passphrase and, at authPriv, the privacy passphrase, either left
+  empty to keep it. A noAuthNoPriv profile has nothing to re-enter and
+  its button says so. **The server refuses a secret the profile does not
+  have, in words** - a community for a v3 profile, a passphrase for a v2c
+  one - where it stored whatever it was sent. And the page now shows the
+  server's own answer after a save: what re-entering in place risks while
+  the device's secret and the stored one differ, which it had been
+  replacing with a line of its own.
+
+- **Signing out, or a session ending, reloads the page.** It used to
+  hide the app behind the sign-in form with everything still in it: the
+  last user's tables, a display link minted a minute earlier, timers
+  still asking, and every remembered selection, waiting for whoever
+  signed in next on that screen. A fresh page forgets all of it at once.
+
+- **The guard on alert rules refuses a third shape of slow pattern, and a
+  stored rule that has it says so on its row.** A regular-expression rule
+  is tested against every message on the thread that receives them, a
+  regex cannot be interrupted, and the line is whatever a sender sends -
+  so a pattern that can take seconds on one line is refused where it is
+  written. Two shapes were: a repeat of a group that repeats, and more
+  than one `.*`. An outside review measured others through the guard at
+  seconds to never on a line of one to four thousand characters -
+  `(a+){3}$`, `\S+y\S+y\S+z`, `[\s\S]*error[\s\S]*timeout[\s\S]*x` - and
+  they are one shape: **two repeats that could each have taken the same
+  run of characters, with more of the pattern after them.**
+  `user \S+@\S+ logged in` has it too: on a line of at-signs the engine
+  tries every way of dividing them between the two.
+
+  That shape is now refused when a rule is saved, naming the two repeats
+  and what to write instead (`[^@\s]+@\S+`). Repeats that share nothing
+  are untouched: `user=\S+ src=\S+ dst=\S+ denied`, `(\d+\.){3}\d+`,
+  `[^"]*"[^"]*"`. **A rule already stored is not disarmed by the
+  upgrade.** It keeps matching; the log says at start that one crafted
+  line could hold the thread; and its row under System, Syslog and trap
+  alert rules wears SLOW ON A CRAFTED LINE with the reason. A stored rule
+  the guard will not run at all - one written by hand in the database -
+  wears NOT ARMED, where it showed nothing.
+
+- **An SNMPv3 trap is refused however its version is spelled.** The trap
+  port refuses version 3 before the SNMP library parses it, by reading
+  the version from the datagram's first bytes. That read took the
+  version's length to be the one short byte every agent writes; the
+  encoding also allows the same length in long form, and leading zeros,
+  and the library decodes both. A version 3 trap spelled that way was read
+  as "not SNMP", passed the check, and was delivered - under any user
+  name, as before 2026-10-01 - and a version 3 discovery spelled that way
+  was answered with a Report to whatever address it claimed, 111 bytes
+  for 61. Shown against the real receiver after an outside review found
+  it by reading.
+
+  The version is now read as the encoding defines it, and the check is
+  turned round: **only version 1 and 2c messages go on to the library**;
+  a 3 is counted as refused, and anything else - text, another version, a
+  header this cannot read - is dropped as malformed without being parsed.
+  A v1 or v2c trap spelled the long way is still a trap and still arrives.
+  The polling side reads the version the same way, so a Report in a v2c
+  answer is recognised in either spelling.
+
+- **A board's "add missing" can no longer be made to run for ever.**
+  Reconciling a sourced board appends a shape for each newly arrived
+  device, numbering them on from the highest `g<n>` id in the document. A
+  document holding an id at or past 9007199254740991 - a number where
+  adding one changes nothing - left that count unable to advance: the
+  request never returned, and because it ran on the web server's one
+  thread, neither did any other until the service was restarted. No
+  generator writes such an id, but the editor's save takes any document,
+  so a signed-in operator could. Such an id is now left as it is and the
+  numbering continues from the highest one it can count on from. Found by
+  an outside review.
+
+- **Renaming a device carries the syslog and trap rule scoped to it, and
+  the keys of four more kinds of alert.** An alert rule for syslog and
+  traps that is scoped to one device holds that device's name. The rename
+  left it behind, the rule then matched no device, and it went silent - a
+  rule that hears nothing looks exactly like a rule with nothing to hear.
+  And the alerts for a restart, a change, ping loss and log rate are
+  keyed by the device's name, as device-down is: only device-down's key
+  was rewritten, so an open one of the four cleared as "source removed"
+  at the next scan and was raised again under the new name. Both now
+  travel in the rename's one statement with everything else that hangs on
+  the name; the device page names "1 syslog/trap rule" among what was
+  carried, and the rule hears the device under its new name at once.
+  Found by an outside review: each came after the list in that statement
+  was written.
+
+- **Reports, repeating windows and the daily summary no longer fail for a
+  browser that names its time zone the older way.** The page sends the
+  browser's own zone. The server checked that name against the runtime's
+  list, and the queries then handed it to PostgreSQL, which reads the
+  operating system's zone files - and some distributions no longer install
+  the tz database's older names (Ubuntu 24.04 moved them to a package of
+  their own, `tzdata-legacy`), while a browser can still say
+  `Asia/Calcutta` or `Europe/Kiev`. On such a box the four reports
+  answered "internal error", a repeating maintenance window was refused,
+  an alert's page lost its suggestion of a window, and a daily summary
+  saved from that browser was accepted and never sent. An outside review
+  found the daily summary's half by reading; the rest was measured on a
+  test box.
+
+  A zone name is now resolved before a query sees it: the name as given,
+  then what the runtime resolves it to, then the name the tz database
+  files that zone under today (its 151 links, written into
+  `src/reports/zone-names.ts` by `tools/make-zone-renames.mjs`) - the
+  first of those the database says it knows, asked once a name and
+  remembered. The same zone under another name converts every instant
+  alike, so no figure moves. A name with no zone file under any name is
+  refused in words where it was an error, and the daily summary will not
+  be saved under one. **An install whose browsers use today's names sees
+  no change**, and a daily summary already saved under an older name
+  starts sending without being saved again.
+
+- **A moment without the database no longer costs the alerts a log rule
+  had just matched.** A line that matches an event rule waits up to a
+  second to be written as an alert. A write the database *refused* put its
+  matches back; a write that *threw* - a refused or dropped connection,
+  PostgreSQL restarting under the service - lost every match waiting in
+  it, and a line that matched once is the only notice there will be. It is
+  the hole closed for samples the day before, and an outside review found
+  it by reading; no install is known to have lost an alert to it. The
+  matches are now kept and written by the next write that works.
+
+  What is kept is bounded as it always was - 10,000 keys, the rest folded
+  into each rule's "more than N hosts" row - **and putting back now keeps
+  to that bound, which it did not**: a database refusing writes while
+  invented host names arrived grew the map by its whole bound every
+  second. The counts of lines by sender had the same slip and have the
+  same fix. A match whose content the database refuses is left out alone,
+  and named, where it would have failed every write after it.
+
+  The log says `event alert write failed (...) - N matched alert(s) kept
+  for the next try` at the first three tries and every fifteenth, and
+  `recovered` when it is over. At a stop with the database away, the
+  ingest and collector threads now reach their own exit whatever throws on
+  the way; a thrown reload in either is logged as an error and read again
+  by its timer.
+
+- **A moment without the database no longer costs the samples being
+  written.** The collector writes the fleet's samples once a second, and a
+  write that failed lost its rows. Found on an installed box: the host's
+  own package upgrade restarted PostgreSQL under the service, the database
+  was away a fifth of a second, and the one write that met the refused
+  connection lost ten rows - a poll each of two devices - where the write
+  a second later would have taken them. A batch the database does not take
+  is now kept and written by the next write that works: a refused or
+  dropped connection, a shutdown, a missing partition, a full disk.
+
+  **For four minutes, not for ever.** The hourly rollup closes an hour
+  five minutes after it ends and does not open it again, so a row written
+  later than that would be in the raw table and in no rollup. A kept row
+  older than that margin less a minute (`ROLLUP_SETTLE_MINUTES`, five by
+  default) is given up, the oldest first, and so is anything past 250,000
+  rows; what is given up is counted and logged as an alarm. While the
+  database is away the collector starts no poll - its look for due devices
+  is a query - so what waits is what was in flight, and through a long
+  outage the gap in a chart is the outage's own.
+
+  **A row already there does not wedge the rest.** A write can commit and
+  lose its answer, and its rows written again would be refused by the
+  table's key - the whole batch, at every try. Such a row is left out
+  alone, as a row refused on its content already was, and the rest is
+  written.
+
+  The log says the first three failed tries, then every fifteenth, and one
+  line when it is over; a batch that is waiting is not an alarm, a row
+  lost is. Stopping the service while the database is away now waits its
+  drain deadline (15 s) for the database before it gives the rows up. On
+  `/metrics`, `sample_write_failures_total` now counts failed tries rather
+  than batches lost, and two new counters hold what is lost:
+  `samples_shed_total` (given up while writes failed) and
+  `samples_refused_total` (refused on content). System, Health words a
+  short partition runway to match: the collector keeps a few minutes of
+  samples and loses the rest.
+- **"Unknown Processor Type" is no longer shown as a device's hardware.**
+  A Windows guest's agent answers the processor's name with those words
+  when it cannot name a virtual processor, and they were stored and shown
+  where a model would be: on the hardware report and its CSV, in the
+  Devices page's hardware column and on the device's own page. An agent
+  that answers so is now recorded as naming no processor, and that answer
+  clears what was stored - at each device's next daily identity read, so
+  within a day of the upgrade. A read that gets no answer still keeps
+  what was there.
+- **A port that comes back to a higher speed no longer loses its
+  utilization.** An interface whose measured traffic is more than 10% over
+  the speed it advertises has that speed marked untrusted and its
+  utilization suspended - right for an adapter whose speed is a number its
+  host made up. But the poll that saw a port's speed change judged the
+  traffic of that interval against the speed from the poll before, and
+  marked the port after it had taken the new one: a link back at 10 Gbit/s
+  from 1, already carrying 2 for most of that half minute, was left
+  "untrusted" at 10 Gbit/s, with no utilization and no utilization alert,
+  until its speed was set by hand or changed again. The poll that sees a
+  speed change now marks nothing - its traffic ran under both speeds - and
+  the next poll judges the new one. An interface marked this way in the
+  past is not unmarked by the upgrade: a physical port shown with an
+  untrusted speed is the sign, and setting its speed by hand restores its
+  utilization (the mark itself lifts at its next change of speed).
+- **The collector's log no longer says an interface is gone when a restart
+  only renumbered it.** When a device restarts and hands its interfaces
+  new numbers in a ring - each taking the number of the one before - every
+  row was moved to its new number with its history, correctly, and the log
+  first said of each that "its adapter is no longer there". A renumbered
+  interface now has one line, saying where it went; only an interface whose
+  number was taken and which was not found again is reported as set aside.
+  The log's words only: no row, chart or alert was wrong.
+
+- **A restart no longer leaves every device due at the same moment.** Each
+  device is polled on a grid, one interval after it was last due, and a
+  poll that started more than a quarter interval late began a new grid
+  where it ran - so that lateness was never paid back as a burst. But
+  whatever was late together took the same new grid: after a restart, a
+  stall, or a fleet added in one import, the devices were polled in one
+  burst and stayed due together for good. On the author's network 24 of 31
+  devices were due in the same second of every thirty; on the 30,000-entity
+  lab, a thousand of 1,550 within six seconds, every cycle, queueing for
+  the poll slots. Each device now has its own place in its interval,
+  decided by its id, and is next due at the first of its places at least
+  half an interval after its last poll started. A poll on time is due
+  exactly one interval later, as before; a late one is followed by one gap
+  of between half an interval and one and a half, once, and then the fleet
+  is spread evenly whatever happened to it. Rates are computed from the
+  real time between polls, so no reading changes. The first poll after
+  upgrading moves each device to its place. On that lab the busiest second
+  now holds 51 devices of 1,473 where it held 213, and - with nothing else
+  changed - a 52-port device's poll takes 42 ms where it took 84: its
+  agents had been asked all at once.
+
+- **Rebuilding the scratch test database gave one of the wrong shape.**
+  `tools/make-test-db.sh`, run over a database it had built before, dropped
+  only the oldest tables - and with them the foreign keys of every table
+  added since, which stayed behind with the last run's rows. The scratch
+  tests then failed in twenty-two places, none of them real. A rebuild now
+  starts from an empty schema, and the script refuses a database name that
+  is not nominated as disposable (`rscanvas_test`, a name beginning with
+  it, or the one `DESTRUCTIVE_TEST_DB` names).
+- **A version read for the first time is not recorded as a change.** A
+  device's OS words can gain a version the day a release learns to read
+  it, or the first time its tree answers. The change record took that for
+  the device changing, and the change alert, where it is on, would have
+  raised. Only a version that replaces a stored one counts now.
+
+### Upgrading
+
+- A disk's unit is read on every poll (Fixed, above). Nothing to do: a
+  disk that was reading double or half reads right from the first poll,
+  with no Rediscover. What was recorded before stays as it was recorded.
+- The guard on alert rules refuses one more shape of pattern (Fixed,
+  above). A rule saved before this release keeps running whatever its
+  shape. Look once at System, Syslog and trap alert rules: a row marked
+  SLOW ON A CRAFTED LINE is worth rewriting as its hint says.
+- A rename now carries a syslog and trap rule scoped to the device
+  (Fixed, above). **A device renamed before this release, while such a
+  rule was scoped to it, left that rule naming the old device:** it hears
+  nothing until its scope is set to the device again (System, Syslog and
+  trap alert rules). Nothing else to do.
+- A sample batch the database does not take is kept and written when it
+  answers (Fixed, above). Nothing to do: no schema change and no new
+  setting.
+- The collector's commits no longer wait for the drive (Changed, above).
+  Nothing to do and no schema change. One new optional setting,
+  `COLLECTOR_SYNC_COMMIT` (0): set to 1, each of the collector's commits
+  waits for its flush again, as before this release. Anything but 0 or 1
+  stops the service at start, naming the setting. The collector's line in
+  the log at start says which it is doing.
+- The scheduler's tick is half a second by default (Changed, above).
+  Nothing to do. `POLL_TICK_MS` (500) is not new, only its default: an
+  install that sets it keeps what it set, and 1000 is the old behaviour.
+  The collector's line in the log at start says the tick in force. While
+  the database cannot be reached the collector logs a line for each look
+  that fails, so about two a second where it was one.
+- Adds one table and two columns (`sql/slice71.sql`, `sql/slice72.sql`);
+  the installer applies them. One new optional setting,
+  `LINK_EVENT_RETENTION_DAYS` (30): how long the record of link changes is
+  kept. The first poll of each device after the upgrade writes once more
+  than usual, to give the values it already holds their time. One more
+  optional setting, `LINK_FLAP_WINDOW_MIN` (60): the window the
+  link-flapping alert counts drops over.
+- Adds two small tables for the counts of log lines (`sql/slice74.sql`);
+  the installer applies them. Counting starts when the upgraded service
+  does: a device's page shows its lines from then on, and a search that
+  reaches back before that moment counts lines as it did. Two optional
+  settings: `LOG_COUNT_FLUSH_MS` (10000), how often the received counts
+  are written, and `LOG_COUNT_SENDERS_MAX` (20000), how many senders a
+  minute are counted by name before the rest are counted together. One
+  more, `LOG_RATE_WINDOW_MIN` (5): the minutes the log-rate alert's level
+  is a count over. Nothing alerts on how much a device logs until a level
+  is set.
+- Adds one column to the alerts (`sql/slice75.sql`); the installer applies
+  it. Nothing to do. It records why an alert's notifications were waived -
+  a maintenance window, a notify policy or a group alert - from the
+  upgrade on; alerts already on record keep none.
+- Adds one column to the entities (`sql/slice76.sql`); the installer
+  applies it, and it must be applied before the upgraded service starts -
+  the poll's own write names it. The no-reading warning is on from the
+  upgrade: a watched sensor that is already blank starts counting at its
+  first poll afterwards, so one that has been blank for a month raises a
+  warn an hour after the upgrade, once. Read it as the list of sensors that
+  were not being watched while they looked watched; Rediscover on the
+  device's page deals with most of them, and a sensor's card can leave
+  that sensor out. One optional setting, `NO_READING_ALERT_MIN` (60).
+- Adds two tables and one function for who is told (`sql/slice73.sql`);
+  the installer applies them. Nothing to do: with no route, every alert
+  goes where it went before, and an install with `ALERT_SMTP_TO` or
+  `ALERT_NTFY_TOPIC` set keeps telling the same people. A relay with no
+  `ALERT_SMTP_TO` was reported as half set; it is whole now once the page
+  names an address, and System, Health says where to name one.
+- Adds one table and three columns for what a port was
+  (`sql/slice77.sql`); the installer applies them, and they must be applied
+  before the upgraded service starts - the poll's own read names the new
+  columns. Nothing to do: every port starts from the speed, description and
+  name it has, and nothing is recorded until one changes. The speed alert
+  is off until turned on.
+- Two alert rules are quieter from the upgrade, with nothing to apply. A
+  web or TCP check alerts down on its second failed run in a row, the
+  second taken about half a minute after the first. A port's discards
+  alert only where they are at least half a percent of its traffic that
+  way; a port that should alert on any discard at its level, as before,
+  takes a share of 0 in its gear, and `ifRules.discardShare: null` in
+  `ALERT_RULES_JSON` is the old rule everywhere. A discards level already
+  set on a port keeps its numbers and gains the share.
+- Adds one table for the daily summary's setting and its record
+  (`sql/slice79.sql`); the installer applies it. Nothing to do, and
+  nothing is sent: the summary is off, with an empty list, until an
+  administrator turns it on.
+- Adds four columns for a device's serial number and what is typed for it
+  (`sql/slice78.sql`), and lets the change record hold a serial; the
+  installer applies them. Nothing to do. At its first poll after the
+  upgrade every device's identity is read once more than usual, which is
+  how its serial arrives the same day; a first value is not a change, so
+  nothing is recorded and nothing alerts. One new right, the hardware
+  report's CSV, held by operators and admins.
+
 ## 0.1.0-beta.1 - 2026-11-08
 
 The first beta. Its features are alpha.13's; what it adds is a promise

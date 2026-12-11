@@ -94,6 +94,13 @@ export type Action =
     // strictly more, since a profile can be pointed at devices already there.
     | 'credential.read'
     | 'credential.write'
+    // Who is told (SLICE-NOTIFY-ROUTING-PLAN.md, ruling 10): the lists are
+    // people's addresses, and changing one changes who hears that a site is
+    // down - or stops them hearing. Admin to read, admin to write; Health
+    // keeps showing which channels are set to everyone who can see it,
+    // without an address.
+    | 'notify.read'
+    | 'notify.write'
     // Disabling stops the poller; deleting destroys the row and its entities.
     // Separate actions because the errors run opposite ways - the same
     // reasoning that gave operators token.revoke without token.mint - and a
@@ -143,7 +150,14 @@ export type Action =
     // of the author's choosing, from inside the network, on a schedule -
     // the same power as adding a device, so the same role: admin. Pausing
     // one is device.track (an untrack, operator and up), as for a sensor.
-    | 'check.write';
+    | 'check.write'
+    // The hardware report's CSV (slice 78): every device's serial number in
+    // one file. READING the report is devices.read - a viewer sees what the
+    // Devices page already shows them, a row at a time. TAKING IT AWAY is
+    // the logs' split again (syslog.read and syslog.export): operator and
+    // up, and each export is one audit row saying who and how many rows. A
+    // serial number is what a vendor asks for to prove a unit is yours.
+    | 'hardware.export';
 
 export interface Resource {
     type: 'system' | 'user' | 'syslog' | 'board';
@@ -179,6 +193,7 @@ const BY_ROLE: Record<Role, ReadonlySet<Action>> = {
         'alerts.read',
         'devices.read',
         'syslog.export',
+        'hardware.export',
         'user.setPasswordOwn',
         'board.read',
         'board.write',
@@ -214,6 +229,7 @@ const BY_ROLE: Record<Role, ReadonlySet<Action>> = {
         'alerts.read',
         'devices.read',
         'syslog.export',
+        'hardware.export',
         'user.read',
         'user.create',
         'user.delete',
@@ -235,6 +251,8 @@ const BY_ROLE: Record<Role, ReadonlySet<Action>> = {
         'alertrule.write',
         'credential.read',
         'credential.write',
+        'notify.read',
+        'notify.write',
         'audit.read',
         'retention.read',
         'retention.preview',

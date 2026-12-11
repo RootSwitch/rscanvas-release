@@ -30,7 +30,8 @@ import { OPS, closeAll, laneCalls } from '../store/index.ts';
 import { newCaller, runAs, step, describeOverrun, type Caller } from '../store/caller.ts';
 import { scanTick } from '../alerts/scan.ts';
 import { BASELINE_DAYS } from '../alerts/tempchange.ts';
-import { dispatchEvent, retryPass, flushDigests, queuedEventGate } from '../alerts/notify.ts';
+import { dispatchEvent, retryPass, flushDigests, queuedEventGate, loadRouting, channelConfig } from '../alerts/notify.ts';
+import { liveChannels } from '../alerts/routes.ts';
 import { NotifyBudget } from '../alerts/notify-budget.ts';
 import { serial } from './serial.ts';
 import type { FrontierState, JobsStats } from './protocol.ts';
@@ -558,6 +559,8 @@ const eventsToNotify: ScanEvent[] = [];
 // The one sending budget (review F19; alerts/notify-budget.ts says what it
 // allows and what happens past it). Owned here, by the thread that sends.
 const notifyBudget = new NotifyBudget(CONFIG.alertNotifyBurst, CONFIG.alertNotifyPerMinute);
+/** When the pass last said its routes were unreadable (told once a minute). */
+let lastRoutingWarnMs = 0;
 
 async function alertNotify(): Promise<string> {
     // Dispatch queued events at their true type (an escalate arrives as an
@@ -568,6 +571,13 @@ async function alertNotify(): Promise<string> {
     // backoff.
     const events = eventsToNotify.splice(0);
     let sent = 0;
+    // WHO IS TOLD, read once for the pass (alerts/routes.ts): everyone's
+    // destination and the routes. A refused read falls back to everyone as
+    // the environment names them, and says so here at most once a minute.
+    step('reading who is told');
+    const routing = await loadRouting('jobs', (line: string) => {
+        if (Date.now() - lastRoutingWarnMs >= 60_000) { lastRoutingWarnMs = Date.now(); console.warn(`[notify] ${line}`); }
+    });
     // WRITE-IN-LOOP-OK: a READ, and the loop is bounded by the notify
     // batch rather than by fleet size - it cannot scale with entities.
     for (const ev of events) {
@@ -584,13 +594,14 @@ async function alertNotify(): Promise<string> {
         // without reading it: the maintenance skip of an escalate is the
         // one that keeps the window's gate whole.
         if (queuedEventGate(ev.type, rec.rows[0]) !== 'send') continue;
-        if (await dispatchEvent(ev.type, rec.rows[0], { budget: notifyBudget })) sent++;
+        if (await dispatchEvent(ev.type, rec.rows[0], { budget: notifyBudget, routing })) sent++;
     }
-    const r = await retryPass(new Date(), notifyBudget);
+    const r = await retryPass(new Date(), notifyBudget, routing);
     sent += r.sent;
-    // What the budget held, once a minute per channel, as one message.
+    // What the budget held, once a minute per channel, as one message to
+    // each distinct set of people.
     step('digests');
-    sent += await flushDigests(notifyBudget);
+    sent += await flushDigests(notifyBudget, Date.now(), routing);
     // Channel health, refreshed once a minute off the pass that owns the
     // channels (easy-win E6): the trailing-failure streaks ride JobsStats so
     // the health page can say "email has failed 96 times since Tuesday"
@@ -600,7 +611,11 @@ async function alertNotify(): Promise<string> {
         step('channel health');
         const ch = await OPS.notifyChannelHealth();
         if (ch.ok) {
-            notifyChannels = ch.rows.map((c) => ({
+            // Only the channels that exist now (alerts/routes.ts
+            // liveChannels): a route deleted or renamed while its topic was
+            // failing must not keep Health red for the week its record lasts.
+            const live = liveChannels(channelConfig(routing).enabled, routing.everyone, routing.routes);
+            notifyChannels = ch.rows.filter((c) => live.has(c.channel)).map((c) => ({
                 channel: c.channel,
                 trailingFailures: c.trailing_failures,
                 lastDeliveredTs: c.last_delivered_ts === null ? null : c.last_delivered_ts.toISOString(),
@@ -727,10 +742,18 @@ every(CONFIG.retentionIntervalMs, 'retention:alerts', async () => {
     // internet latency nobody asked for is still a table that grows.
     const p = await OPS.prunePingSamples(CONFIG.pingHistoryDays);
     if (!p.ok) throw new Error(`lane refused (${p.reason})`);
+    // The record of link changes has its own horizon too (sql/slice71.sql).
+    const l = await OPS.pruneLinkEvents(CONFIG.linkEventRetentionDays);
+    if (!l.ok) throw new Error(`lane refused (${l.reason})`);
+    // Counts of log lines go when their lines' partition has (slice 74).
+    const c = await OPS.pruneLogCounts();
+    if (!c.ok) throw new Error(`lane refused (${c.reason})`);
     return `pruned ${r.rows[0]?.n ?? '0'} cleared alert(s), `
         + `${n.rows[0]?.n ?? '0'} aged notification row(s), `
         + `${w.rows[0]?.n ?? '0'} expired window(s) past ${CONFIG.alertRetentionDays}d, `
-        + `${p.rows[0]?.n ?? '0'} ping sample(s) past ${CONFIG.pingHistoryDays}d and rolled up`;
+        + `${p.rows[0]?.n ?? '0'} ping sample(s) past ${CONFIG.pingHistoryDays}d and rolled up, `
+        + `${l.rows[0]?.n ?? '0'} link change(s) past ${CONFIG.linkEventRetentionDays}d, `
+        + `${c.rows[0]?.n ?? '0'} log count(s) older than the oldest messages kept`;
 });
 // Generation corpses (INVESTIGATION-DUP-INTERFACES remedy 6): untracked,
 // week-stale, superseded interface rows from ifIndex re-deals. Its own job

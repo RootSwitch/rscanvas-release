@@ -150,5 +150,17 @@ agent.close();
     eq('after an abort, neither a GET nor a walk reaches the library', [reached, g.how, w.how], [0, REASON, REASON]);
 }
 
+{
+    // The probe is the one path that meets a device for the first time, and
+    // it walked its eight columns all at once (2026-11-28) where the poller
+    // keeps to SNMP_WALK_CONCURRENCY because a RouterOS agent drops requests
+    // past eight or so in flight. Held by its text: the bound itself is
+    // walkMany's, which the poller's own tests exercise.
+    const fs = await import('node:fs');
+    const probe = fs.readFileSync(new URL('../src/collector/probe.ts', import.meta.url), 'utf8');
+    eq('the onboarding probe walks its columns through walkMany, and starts no walks side by side',
+        [/await walkMany\(session, \[\s*IFX\.ifName,/.test(probe), /Promise\.all\(\[\s*walk\(/.test(probe)], [true, false]);
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exitCode = fail === 0 ? 0 : 1;

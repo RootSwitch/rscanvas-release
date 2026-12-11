@@ -48,7 +48,9 @@ for (const role of ROLES) {
 const WRITES: Action[] = [
     'device.create', 'check.write', 'device.delete', 'device.rename', 'device.address', 'device.disable', 'device.track',
     'device.speed', 'device.group', 'device.mute', 'alert.suppress', 'alert.ack', 'alertrule.write', 'credential.write',
-    'syslog.export', 'board.write', 'token.mint', 'token.revoke', 'user.create', 'user.delete', 'user.setRole',
+    'notify.write',
+    'syslog.export', 'hardware.export', 'board.write', 'token.mint', 'token.revoke', 'user.create', 'user.delete',
+    'user.setRole',
 ];
 const MATRIX: Array<[Action, Role[]]> = [
     ['device.mute', ['operator', 'admin']],
@@ -60,6 +62,9 @@ const MATRIX: Array<[Action, Role[]]> = [
     // Slice 62: "I am on this" is the shift's claim, not a viewer's.
     ['alert.ack', ['operator', 'admin']],
     ['syslog.export', ['operator', 'admin']],
+    // Slice 78: every serial number in one file is the shift's to take, not
+    // a viewer's - who still reads the report on the page.
+    ['hardware.export', ['operator', 'admin']],
     ['device.rename', ['admin']],
     ['device.address', ['admin']],
     ['device.create', ['admin']],
@@ -69,6 +74,9 @@ const MATRIX: Array<[Action, Role[]]> = [
     ['device.delete', ['admin']],
     ['alertrule.write', ['admin']],
     ['credential.read', ['admin']],
+    // Who is told: the lists are people's addresses (routing plan, ruling 10).
+    ['notify.read', ['admin']],
+    ['notify.write', ['admin']],
 ];
 const viewer = new Set(actionsFor('viewer'));
 ok('a viewer holds no write action at all', WRITES.every((a) => !viewer.has(a)),

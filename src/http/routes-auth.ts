@@ -7,7 +7,8 @@
 import type http from 'node:http';
 import * as auth from '../auth/index.ts';
 import { actionsFor, isRole, type Principal, type Role } from '../auth/authorize.ts';
-import { sendJson, readJsonBody, str, clientIp, inetOrNull, enforce } from './respond.ts';
+import { sendJson, readJsonBody, str, clientIp, inetOrNull, enforce, clampCount } from './respond.ts';
+import { safeLogArgs } from '../logsafe.ts';
 
 function fail(res: http.ServerResponse, status: number, detail: string): void {
     sendJson(res, status, { ok: false, detail });
@@ -44,12 +45,16 @@ export async function login(req: http.IncomingMessage, res: http.ServerResponse)
         fail(res, 429, 'Too many failed attempts. Try again later.');
         return;
     }
-    let user: Awaited<ReturnType<typeof auth.checkLogin>> = null;
-    try {
-        user = await auth.checkLogin(username, password);
-    } finally {
-        auth.endLoginAttempt(attempt, user !== null);
+    // Judged, or not: a store that could not be asked has not said the
+    // password was wrong, and the attempt is not counted as if it had
+    // (auth.judgeLoginAttempt). It answered 500 and cost a try of the five.
+    const judged = await auth.judgeLoginAttempt(attempt, () => auth.checkLogin(username, password));
+    if (!judged.asked) {
+        console.error(new Date().toISOString(), '[auth] a sign-in could not be checked:', ...safeLogArgs([judged.why]));
+        fail(res, 503, 'Sign-in could not be checked just now - the store did not answer. Try again in a moment.');
+        return;
     }
+    const user = judged.user;
 
     if (!user) {
         // One message for every failure mode: no such user, wrong password,
@@ -203,13 +208,13 @@ export async function setPassword(
     if (own) {
         const attempt = auth.beginLoginAttempt(clientIp(req), target);
         if (attempt === null) { fail(res, 429, 'Too many failed attempts. Try again later.'); return; }
-        let check: Awaited<ReturnType<typeof auth.checkLogin>> = null;
-        try {
-            check = await auth.checkLogin(target, str(body, 'currentPassword'));
-        } finally {
-            auth.endLoginAttempt(attempt, check !== null);
+        const judged = await auth.judgeLoginAttempt(attempt, () => auth.checkLogin(target, str(body, 'currentPassword')));
+        if (!judged.asked) {
+            console.error(new Date().toISOString(), '[auth] a current password could not be checked:', ...safeLogArgs([judged.why]));
+            fail(res, 503, 'The current password could not be checked just now - the store did not answer. Try again in a moment.');
+            return;
         }
-        if (!check) { fail(res, 403, 'Current password is incorrect.'); return; }
+        if (!judged.user) { fail(res, 403, 'Current password is incorrect.'); return; }
     }
 
     try {
@@ -230,7 +235,7 @@ export async function listAudit(
     res: http.ServerResponse, principal: Principal, params: URLSearchParams,
 ): Promise<void> {
     if (!enforce(res, principal, 'audit.read')) return;
-    const limit = Math.min(Math.max(1, Number(params.get('limit') ?? 100)), 1000);
+    const limit = clampCount(params.get('limit'), 100, 1000);
     const rows = await auth.listAuditRows(limit);
     sendJson(res, 200, { ok: true, entries: rows });
 }

@@ -24,6 +24,7 @@
 import {
     matchVendor, pickRamRow, fsTracked, plausibleC, fanTracked, stateTracked, tempNameValid,
     sensorRaw, sensorSample, VENDORS, decodeExtendName, extendKind, CISCO_ENVMON_STATE_TEXTS,
+    atOwnLimit, vendorsToProbe, vendorFromProbe, hrUnitsOid,
     type SensorExtra,
 } from '../src/collector/sensors.ts';
 
@@ -119,6 +120,39 @@ function main(): void {
         eq('hr-storage multiplies allocation units into BYTES', [s.v0, s.v1], [4096000, 20480000]);
         eq('used answering without size keeps used',
             sensorSample('fs', extra, lookup({ u: 1000 })).v1, null);
+    }
+    {
+        // net-snmp picks a filesystem's unit by its size: a size falling
+        // under a power of two of its units halves the unit and doubles the
+        // counts between two polls (2026-12-03: four datasets read double).
+        // The unit kept from discovery here is 4,096; the agent now says 2,048.
+        const ST = '1.3.6.1.2.1.25.2.3.1';
+        const extra: SensorExtra = {
+            style: 'hr-storage', allocUnits: 4096, usedOid: `${ST}.6.31`, sizeOid: `${ST}.5.31`,
+        };
+        const U = `${ST}.4.31`;
+        eq('the unit is asked from the same row of the table', hrUnitsOid(extra), U);
+        const halved = sensorSample('fs', extra, lookup({ [`${ST}.6.31`]: 2000, [`${ST}.5.31`]: 10000, [U]: 2048 }));
+        eq('the unit given with the counts wins over the one kept from discovery - the same bytes, not double',
+            [halved.v0, halved.v1], [4096000, 20480000]);
+        const doubled = sensorSample('fs', extra, lookup({ [`${ST}.6.31`]: 500, [`${ST}.5.31`]: 2500, [U]: 8192 }));
+        eq('and the other way, a unit doubled reads the same bytes, not half',
+            [doubled.v0, doubled.v1], [4096000, 20480000]);
+        const cases: Array<[string, unknown]> = [
+            ['not answered', undefined], ['zero', 0], ['negative', -4096], ['not a number', 'noSuchInstance'],
+        ];
+        for (const [label, unit] of cases) {
+            const m: Record<string, unknown> = { [`${ST}.6.31`]: 1000, [`${ST}.5.31`]: 5000 };
+            if (unit !== undefined) m[U] = unit;
+            const s = sensorSample('fs', extra, lookup(m));
+            eq(`a unit ${label} falls back to the one kept from discovery`, [s.v0, s.v1], [4096000, 20480000]);
+        }
+        eq("a row whose OIDs are not the table's has no unit to ask",
+            hrUnitsOid({ style: 'hr-storage', allocUnits: 4096, usedOid: 'u', sizeOid: 's' }), undefined);
+        eq('nor has a row of another style', hrUnitsOid({ style: 'used-free', sizeOid: `${ST}.5.31` }), undefined);
+        eq('nor a size OID with no index', hrUnitsOid({ style: 'hr-storage', sizeOid: `${ST}.5.` }), undefined);
+        eq('the memory row is read the same way',
+            hrUnitsOid({ style: 'hr-storage', allocUnits: 65536, usedOid: `${ST}.6.2`, sizeOid: `${ST}.5.2` }), `${ST}.4.2`);
     }
     {
         const extra: SensorExtra = { style: 'used-free', usedOid: 'u', freeOid: 'f' };
@@ -228,6 +262,48 @@ function main(): void {
         const apc = VENDORS.find((v) => v.key === 'apc-smartups');
         const runtime = apc?.metrics?.find((m) => m.kind === 'runtime');
         eq('the APC runtime divisor is 100 (TimeTicks to seconds)', runtime?.div, 100);
+    }
+
+    // Aricent's ISS (2026-11-14): a QNAP QSW walked in July and again in
+    // November. PROVEN ABLE TO FAIL with tools/test-discover.ts beside it -
+    // the ledger (IDEAS-2026-11-12.md) lists the defects planted.
+    console.log('\nan ISS switch: known by its own tree, read as percentages');
+    {
+        const iss = VENDORS.find((v) => v.key === 'aricent-iss');
+        eq('nothing it says of itself matches a vendor: mib-2 for an object ID, one word for a description',
+            matchVendor('1.3.6.1.2.1', 'SNMPV2'), null);
+        eq('it is named by the one OID asked of an agent nobody matched',
+            vendorsToProbe().map((v) => [v.key, v.probe]), [['aricent-iss', '1.3.6.1.4.1.2076.81.1.1.0']]);
+        eq('whoever answers that with text is the vendor; nothing, and blanks, are not',
+            [vendorFromProbe(() => 'QSW-M408-4C')?.key ?? null, vendorFromProbe(() => null), vendorFromProbe(() => undefined),
+                vendorFromProbe(() => '  ')], ['aricent-iss', null, null, null]);
+        eq('only the probe OID is listened to', vendorFromProbe((oid) => (oid === iss?.probe ? null : 'text')), null);
+        eq('its processor is one scalar, listed and not watched; its memory and flash percentages with no sizes; its temperature has its limit beside it',
+            [iss?.cpu, iss?.metrics?.map((m) => [m.kind, m.name, m.oid, m.pct]),
+                iss?.temp?.style === 'scalars' ? iss.temp.sensors.map((t) => [t.oid, t.limitOid, t.div]) : null],
+            [{ style: 'scalar-gauge-pct', oid: '1.3.6.1.4.1.2076.81.1.68.0', tracked: false },
+                [['mem', 'Memory', '1.3.6.1.4.1.2076.81.1.73.0', true], ['fs', 'Flash', '1.3.6.1.4.1.2076.81.1.75.0', true]],
+                [['1.3.6.1.4.1.2076.81.1.66.0', '1.3.6.1.4.1.2076.81.1.65.0', 1]]]);
+        eq('the supply voltage that read its own surge limit, and the stack\'s two versions, are not sensors',
+            JSON.stringify(iss).match(/2076\.81\.1\.(2|3|69|70|71)\.0/g) ?? [], []);
+
+        eq('no other vendor\'s processor is left unwatched', VENDORS.filter((v) => v.cpu?.tracked === false).map((v) => v.key), ['aricent-iss']);
+        eq('40 against a limit of 40 is the limit read back; one off either way, or no limit to hold it against, is a reading',
+            [atOwnLimit(40, 40), atOwnLimit(39, 40), atOwnLimit(41, 40), atOwnLimit(40, null), atOwnLimit(null, 40)],
+            [true, false, false, false, false]);
+
+        const pct: SensorExtra = { style: 'pct', valueOid: 'm', div: 1, unit: '%' };
+        const none = { v0: null, v1: null, status: null };
+        eq('66 percent is 66 of 100 - what every reader of used-over-total divides',
+            sensorSample('mem', pct, lookup({ m: 66 })), { v0: 66, v1: 100, status: null });
+        eq('0 percent is a reading, and so is 100',
+            [sensorSample('fs', pct, lookup({ m: 0 })), sensorSample('fs', pct, lookup({ m: 100 }))],
+            [{ v0: 0, v1: 100, status: null }, { v0: 100, v1: 100, status: null }]);
+        eq('past 100, below 0, or unanswered: no reading - and never a total with nothing used against it',
+            [sensorSample('mem', pct, lookup({ m: 101 })), sensorSample('mem', pct, lookup({ m: -1 })),
+                sensorSample('mem', pct, lookup({}))], [none, none, none]);
+        eq('a divisor is applied before the bounds (tenths of a percent)',
+            sensorSample('mem', { ...pct, div: 10 }, lookup({ m: 663 })), { v0: 66.3, v1: 100, status: null });
     }
 
     console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

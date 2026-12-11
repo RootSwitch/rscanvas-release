@@ -68,7 +68,16 @@ export async function verifyPassword(password: string, stored: string): Promise<
         }
 
         const expected = Buffer.from(hashB64, 'base64');
-        const actual = await scryptAsync(password, Buffer.from(saltB64, 'base64'), expected.length, opts);
+        const salt = Buffer.from(saltB64, 'base64');
+        // A RECORD WITH NO DIGEST VERIFIED EVERY PASSWORD (2026-11-28, an
+        // outside review): the digest's own length is the length asked of
+        // scrypt, so an empty one was compared with an empty one, and equal.
+        // hashPassword writes 32 bytes behind a 16-byte salt and nothing else
+        // writes the column, so it took a hand in the database; a record
+        // shorter than half of each is not one this wrote, and matches
+        // nothing.
+        if (expected.length < 16 || salt.length < 8) return false;
+        const actual = await scryptAsync(password, salt, expected.length, opts);
         // Lengths must match or timingSafeEqual throws rather than returning
         // false, which would turn a malformed record into a 500.
         if (actual.length !== expected.length) return false;

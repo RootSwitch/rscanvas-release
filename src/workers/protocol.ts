@@ -107,10 +107,14 @@ import type { HeartbeatStats } from '../heartbeat.ts';
 //   truncated/nulsStripped    shutdown, which is a delta by construction.
 //   shedByUs, laneBusyEvents  DISPLAY.
 //   polls/failures/discovered DISPLAY.
+//   linkWrites/linkEvents     DISPLAY.
+//   pollStartPeak/Mean        DISPLAY.
 //   samplesWritten            DISPLAY.
 //   writeFailures             DISPLAY - and flagged in the sweep findings as a
 //                             field that SHOULD drive a verdict. If it ever
 //                             does, it needs a rate or a delta, not a bound.
+//   samplesShed/Refused       DISPLAY. Rows lost by the sample writer: given
+//                             up while writes failed, or refused on content.
 //   asyncErrors               DISPLAY on every thread.
 //   runs, skippedInFlight     DISPLAY, both cumulative.
 //   failures (per job)        DISPLAY, and this is why consecutiveFailures
@@ -263,8 +267,34 @@ export interface CollectorStats {
     failures: number;
     discovered: number;
     samplesWritten: number;
-    /** DISPLAY - see the sweep findings. Samples DISCARDED, and health is silent. */
+    /** DISPLAY. Link changes (src/collector/linkchange.ts): the statements
+     *  issued - one a device, only on a poll where an ifLastChange moved or
+     *  a state changed - and the changes recorded by them. A quiet fleet
+     *  holds both still, which is the measurement: the steady state costs a
+     *  column of the walk and no write. */
+    linkWrites: number;
+    linkEvents: number;
+    /** DISPLAY. How evenly polls start (src/collector/schedule.ts): the most
+     *  that began in any one second of the last five minutes, and the mean
+     *  a second. A spread schedule reads a peak of up to about twice the
+     *  mean - 64 to 119 against 50 on the lab, because the busiest second
+     *  of three hundred is the one after a brief stall. The burst after a
+     *  restart reads near four times the mean, once; a fleet due all at
+     *  once, which is what a restart used to leave behind, would read so
+     *  every cycle (never measured: the number came with the fix). */
+    pollStartPeak: number;
+    pollStartMean: number;
+    /** DISPLAY - see the sweep findings. Sample write ATTEMPTS that failed.
+     *  Since 2026-11-27 a failed batch is kept and tried again
+     *  (sample-writer.ts), so this no longer counts loss; the two below do. */
     writeFailures: number;
+    /** DISPLAY. Sample rows given up while writes were failing - older than
+     *  the writer keeps, or past its ceiling. Lost. */
+    samplesShed: number;
+    /** DISPLAY. Sample rows the database refused on their content and that
+     *  were left out alone. Lost. */
+    samplesRefused: number;
+    /** Rows waiting for the next flush, kept ones among them. */
     pendingSamples: number;
     inFlight: number;
     inFlightDown: number;
@@ -334,6 +364,9 @@ export interface CollectorStats {
     checks?: {
         scheduled: number; inFlight: number; runs: number; notOk: number;
         skippedInFlight: number; unreadable: number;
+        /** 2026-11-22: confirming runs started - the one more run a web or TCP
+         *  check's first failure asks for. Cumulative; counted in runs too. */
+        confirms?: number;
         /** Slice 60: the iperf3 client is installed (null until asked). */
         iperf3?: boolean | null;
         /** Slice 61: max-mode throughput tests that came due outside their hours. */
@@ -345,8 +378,9 @@ export interface CollectorStats {
      * VERDICT. isPartitionHealthy(_, 'collector').
      *
      * Present for the same reason as IngestStats.partitions, and it was absent.
-     * The collector discards samples on a write failure by design, so a missing
-     * partition costs data immediately rather than filling a queue - which
+     * The collector keeps a failed batch for a few minutes and no longer
+     * (sample-writer.ts; it kept none before 2026-11-27), so a missing
+     * partition costs data within minutes rather than filling a queue - which
      * makes the runway MORE urgent here, not less. Adding it to the shared type
      * is what forces the worker to publish it.
      */
@@ -734,11 +768,85 @@ export function isNotifyDelivering(
     if (dead.length === 0) return { healthy: true };
     return {
         healthy: false,
-        problem: dead.map((c) => `notification channel "${c.channel}" has failed its last `
-            + `${c.trailingFailures} delivery attempts (last delivered ${c.lastDeliveredTs ?? 'never'}) - `
-            + 'alerts are being raised and nobody is being told; each alert\'s delivery history says why')
+        // A route's ntfy topic is a channel of its own, "ntfy:<route name>"
+        // (alerts/routes.ts routeChannel), and it is said as that: the rest
+        // of what the route is told may be arriving, and the place to look
+        // is the route's topic, not the server's settings.
+        problem: dead.map((c) => (c.channel.startsWith('ntfy:')
+            ? `the ntfy topic of the route "${c.channel.slice(5)}" has failed its last `
+                + `${c.trailingFailures} delivery attempts (last delivered ${c.lastDeliveredTs ?? 'never'}) - `
+                + 'what that route is told by ntfy is not arriving; check its topic on System, Notifications - '
+                + 'each alert\'s delivery history says why'
+            : `notification channel "${c.channel}" has failed its last `
+                + `${c.trailingFailures} delivery attempts (last delivered ${c.lastDeliveredTs ?? 'never'}) - `
+                + 'alerts are being raised and nobody is being told; each alert\'s delivery history says why'))
             .join('; '),
     };
+}
+
+/**
+ * THE DAILY SUMMARY, as the main thread last saw it (alerts/daily-summary.ts; the
+ * main thread owns its clock, so this is not a worker's report).
+ */
+export interface SummaryHealth {
+    /** How long this process has run. */
+    uptimeMs: number;
+    /** How long since its setting was last read; null = never in this process. */
+    readAgeMs: number | null;
+    /** Why the last read was refused, when it was. */
+    readReason: string | null;
+    enabled: boolean;
+    /** A relay and a From are set to send it by. */
+    relay: boolean;
+    /** Tries that have failed in a row, and what the last one said. */
+    tries: number;
+    tryDetail: string | null;
+    /** When the last one was delivered. */
+    sentTs: string | null;
+}
+
+/** Failed tries in a row before Health says so: about seven minutes of the curve. */
+export const SUMMARY_FAILURES_ALARM = 3;
+/** A setting unread for this long is a clock that is not running. */
+export const SUMMARY_UNREAD_ALARM_MS = 5 * 60_000;
+
+/**
+ * IS THE DAILY SUMMARY GETTING OUT? It is the one message here that belongs
+ * to no alert, so nothing else would say that it has stopped: on a quiet
+ * day it is the only mail sent, and a relay that has started refusing would
+ * show nowhere until the next alert. Three things are wrong, each with its
+ * own words: its setting cannot be read (so nothing can be due - and absent
+ * data is never taken for "off"), it is on with no relay to leave by, or its
+ * last tries failed. Off is healthy, and silent.
+ */
+export function isSummaryDelivering(s: SummaryHealth | null | undefined): HealthVerdict {
+    if (s === null || s === undefined) {
+        return { healthy: false, problem: 'the daily summary is not being looked at - its state is absent, so one that is due would not be sent' };
+    }
+    const unreadMs = s.readAgeMs ?? s.uptimeMs;
+    if (unreadMs >= SUMMARY_UNREAD_ALARM_MS) {
+        return {
+            healthy: false,
+            problem: `the daily summary's setting has not been read for ${Math.round(unreadMs / 60_000)} min`
+                + `${s.readReason !== null ? ` (${s.readReason})` : ''} - if it is on, it is not being sent`,
+        };
+    }
+    if (!s.enabled) return { healthy: true };
+    if (!s.relay) {
+        return {
+            healthy: false,
+            problem: 'the daily summary is on but there is no mail relay to send it by - '
+                + 'set ALERT_SMTP_HOST and ALERT_SMTP_FROM, or turn it off on System, Notifications',
+        };
+    }
+    if (s.tries >= SUMMARY_FAILURES_ALARM) {
+        return {
+            healthy: false,
+            problem: `the daily summary has failed its last ${s.tries} tries (${s.tryDetail ?? 'no reason given'}; `
+                + `last delivered ${s.sentTs ?? 'never'}) - it is tried again on the alerts' own curve until midnight`,
+        };
+    }
+    return { healthy: true };
 }
 
 /**
@@ -806,12 +914,13 @@ export function isPartitionHealthy(
     // identical. An operator reading `problems` saw the same sentence twice
     // with no way to tell which writer was short - and the two have different
     // consequences: ingest queues through a missing partition, the collector
-    // DISCARDS. Same principle as absence versus shortage below.
+    // keeps a few minutes of samples and loses the rest. Same principle as
+    // absence versus shortage below.
     worker: 'ingest' | 'collector' = 'ingest',
 ): HealthVerdict {
     // What is lost differs, so the sentence differs.
     const consequence = worker === 'collector'
-        ? 'every sample will be DISCARDED when it reaches zero - the collector does not queue'
+        ? 'no sample can be written when it reaches zero - the collector keeps a few minutes of them and loses the rest'
         : 'every COPY will fail when it reaches zero';
 
     if (p === null || p === undefined) {
@@ -1136,6 +1245,9 @@ export function isFresh(reportAgeMs: number | null, name: string): HealthVerdict
 //   * `CollectorStats.writeFailures` - samples discarded on a write failure by
 //     declared policy, and polls fail routinely because devices go down. Fable
 //     named this one in the 2026-07-27 review and it is still not a verdict.
+//     (2026-11-27: the policy went - a failed batch is kept and tried again,
+//     and what is lost is counted apart, samplesShed and samplesRefused.
+//     Still display: a database that takes no work is health/work.ts's.)
 //
 // NO FIELD WAS UNCLASSIFIABLE. Every one had an answer, which is a weaker
 // result than it sounds: the question had simply never been asked, and asking

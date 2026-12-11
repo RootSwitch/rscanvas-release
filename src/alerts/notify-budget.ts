@@ -27,6 +27,11 @@ export interface HeldNotice {
     /** The one-line form, as the syslog channel would have sent it. */
     line: string;
     heldAt: number;
+    /** Who its own message would have reached (alerts/routes.ts): the email
+     *  addresses, or the ntfy topic. A digest is sent per distinct set, so
+     *  a held alert is told to the same people. Absent on syslog. */
+    to?: string[];
+    topic?: string;
 }
 
 export class NotifyBudget {

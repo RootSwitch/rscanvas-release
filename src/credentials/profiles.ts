@@ -161,3 +161,49 @@ export function validateProfile(body: Record<string, unknown>, desAvailable: boo
             : {}),
     };
 }
+
+/** Which of a profile's secrets a re-entry supplies. */
+export interface SecretsGiven { community: boolean; v3AuthKey: boolean; v3PrivKey: boolean }
+
+/**
+ * WHETHER A RE-ENTERED SECRET IS ONE THIS PROFILE HAS (2026-11-28, an outside
+ * review). The route took whichever of community, auth passphrase and
+ * privacy passphrase it was sent and wrote each into its column, whatever
+ * the profile's version - and the page sent a community for every profile.
+ * So "re-enter secret" on an SNMPv3 profile stored a community it would
+ * never use, changed neither passphrase, and answered that the secret had
+ * been re-entered. A profile is asked only for what its version and level
+ * use, and anything else is refused in words:
+ *
+ *   v1, v2c        the community
+ *   v3 authPriv    the auth passphrase, the privacy passphrase, or both
+ *   v3 authNoPriv  the auth passphrase
+ *   v3 noAuthNoPriv  nothing: it has no secret
+ *
+ * The statement that writes holds the same rule (store/ops.ts,
+ * updateCredentialProfileSecrets), and the scratch-database test asks both
+ * every combination.
+ */
+export function secretsFit(
+    name: string, version: string, v3Level: string | null, given: SecretsGiven,
+): { ok: true } | { ok: false; detail: string } {
+    if (!given.community && !given.v3AuthKey && !given.v3PrivKey) {
+        return { ok: false, detail: 'nothing to update - supply community, v3AuthKey or v3PrivKey' };
+    }
+    if (version !== '3') {
+        if (given.v3AuthKey || given.v3PrivKey) {
+            return { ok: false, detail: `"${name}" is an SNMP v${version} profile: its secret is a community, and it has no SNMPv3 passphrases` };
+        }
+        return { ok: true };
+    }
+    if (given.community) {
+        return { ok: false, detail: `"${name}" is an SNMPv3 profile: it has no community. Re-enter its auth passphrase or its privacy passphrase` };
+    }
+    if (v3Level === 'noAuthNoPriv') {
+        return { ok: false, detail: `"${name}" is a noAuthNoPriv profile: it has no secret to re-enter` };
+    }
+    if (v3Level !== 'authPriv' && given.v3PrivKey) {
+        return { ok: false, detail: `"${name}" is an authNoPriv profile: it has an auth passphrase and no privacy passphrase` };
+    }
+    return { ok: true };
+}

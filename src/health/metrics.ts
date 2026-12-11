@@ -84,9 +84,13 @@ export function serializeMetrics(m: MetricsInput): string {
         line('polls_unrecorded_total', c.pollsUnrecorded?.total);
         family('samples_written_total', 'counter', 'Sample rows written.');
         line('samples_written_total', c.samplesWritten);
-        family('sample_write_failures_total', 'counter', 'Sample batches refused or thrown.');
+        family('sample_write_failures_total', 'counter', 'Sample write attempts refused or thrown; the batch is kept and tried again.');
         line('sample_write_failures_total', c.writeFailures);
-        family('pending_samples', 'gauge', 'Rows accumulated toward the next flush.');
+        family('samples_shed_total', 'counter', 'Sample rows given up while writes were failing: too old to keep, or past the ceiling.');
+        line('samples_shed_total', c.samplesShed);
+        family('samples_refused_total', 'counter', 'Sample rows the database refused on their content, left out alone.');
+        line('samples_refused_total', c.samplesRefused);
+        family('pending_samples', 'gauge', 'Rows waiting for the next flush, kept ones among them.');
         line('pending_samples', c.pendingSamples);
         family('polls_in_flight', 'gauge', 'In-flight polls, by lane.');
         line('polls_in_flight', c.inFlight, 'lane="all"');

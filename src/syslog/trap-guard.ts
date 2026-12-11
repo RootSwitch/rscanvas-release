@@ -70,7 +70,21 @@ export function guardTrapReceiver(
         const inner = s.listeners('message') as Array<(msg: Buffer, rinfo: dgram.RemoteInfo) => void>;
         s.removeAllListeners('message');
         s.on('message', (msg: Buffer, rinfo: dgram.RemoteInfo) => {
-            if (snmpVersion(msg) === 3) { onDrop('v3', '', rinfo); return; }
+            // ONLY v1 AND v2c GO ON TO THE LIBRARY (2026-11-28). This asked
+            // "is it version 3?" and let everything else through, so a
+            // version 3 message this could not read AS 3 - its version
+            // written with a long-form length, which the library decodes -
+            // was let through with the rest: delivered as a trap, and its
+            // discovery answered with a Report to whatever address it
+            // claimed. The versions that are accepted are named instead, and
+            // anything that is not plainly one of them stops here: a 3 is
+            // counted as v3, the rest as malformed.
+            const v = snmpVersion(msg);
+            if (v === 3) { onDrop('v3', '', rinfo); return; }
+            if (v !== 0 && v !== 1) {
+                onDrop('malformed', v === null ? 'not an SNMP message' : `SNMP version field ${v}`, rinfo);
+                return;
+            }
             for (const fn of inner) {
                 try {
                     fn.call(s, msg, rinfo);

@@ -229,6 +229,14 @@ type NetSnmpSession = {
         feedCb: (varbinds: Array<{ oid: string; type: number; value: unknown }>) => boolean | void,
         doneCb: (err: Error | null) => void,
     ) => void;
+    /** GetBulk from `oid` onward, `maxRepetitions` rows a request, until the
+     *  feed callback returns true or the agent's tree ends - subtree() is
+     *  this with a stop at the subtree's edge. */
+    walk: (
+        oid: string, maxRepetitions: number,
+        feedCb: (varbinds: Array<{ oid: string; type: number; value: unknown }>) => boolean | void,
+        doneCb: (err: Error | null) => void,
+    ) => void;
 };
 
 /**
@@ -254,9 +262,22 @@ export function get(session: Session, oids: string[]): Promise<Map<string, SnmpV
     });
 }
 
+type Varbind = { oid: string; type: number; value: unknown };
+
+/** What a walk stores into, and how it learns it has left what was asked for. */
+interface WalkSink {
+    /** Rows stored so far: the row cap and the progress guard both read it. */
+    size: () => number;
+    /** Store one varbind. True means it lies PAST what was asked for, and
+     *  the walk ends there, cleanly. */
+    put: (vb: Varbind) => boolean;
+}
+
 /**
- * Walk a subtree. Resolves to a Map of index-suffix to value, where the suffix
- * is whatever follows the base OID - for an ifTable column that is the ifIndex.
+ * The walk every walk here is: one conversation of GetBulk requests, fed to a
+ * sink until the agent's tree, or the sink, says it is over. walk() and
+ * walkColumns() below are this with a different sink and a different start,
+ * so neither can have a guard the other lacks.
  *
  * Bounded THREE ways, because the collector's slot budget assumes a poll
  * ends and each bound covers a misbehaviour the others cannot see: maxRows
@@ -269,13 +290,12 @@ export function get(session: Session, oids: string[]): Promise<Map<string, SnmpV
  * the lab's own mock agent. tools/test-walk.ts drives all three against
  * the shipped function.
  */
-export function walk(
-    session: Session, baseOid: string, maxRows = CONFIG.snmpWalkMaxRows,
-    deadlineMs = CONFIG.snmpWalkDeadlineMs,
-): Promise<Map<string, SnmpValue>> {
+function guardedWalk(
+    session: Session, what: string, maxRows: number, deadlineMs: number, sink: WalkSink,
+    begin: (feed: (varbinds: Varbind[]) => boolean | void, done: (err: Error | null) => void) => void,
+): Promise<void> {
     return new Promise((resolve, reject) => {
         if (session.aborted !== null) { reject(new SnmpError(session.aborted, 'timeout')); return; }
-        const out = new Map<string, SnmpValue>();
         let overflowed = false;
         let stalled = false;
         let settled = false;
@@ -294,12 +314,11 @@ export function walk(
             if (settled) return;
             settled = true;
             reject(new SnmpError(
-                `walk of ${baseOid} exceeded its ${deadlineMs}ms deadline - the agent `
+                `walk of ${what} exceeded its ${deadlineMs}ms deadline - the agent `
                 + 'stopped answering mid-walk', 'timeout'));
         }, deadlineMs);
         timer.unref();
-        (session.inner as NetSnmpSession).subtree(
-            baseOid,
+        begin(
             (varbinds) => {
                 // THE PROGRESS GUARD, and why the row cap alone was not one:
                 // `out` is keyed by OID suffix, so an agent that cycles or
@@ -310,23 +329,23 @@ export function walk(
                 // carried real varbinds and grew the map by NOTHING is that
                 // misbehaviour caught at its first repetition, and true ends
                 // the walk right there.
-                const before = out.size;
+                const before = sink.size();
                 let sawData = false;
                 for (const vb of varbinds) {
-                    if (out.size >= maxRows) {
+                    if (sink.size() >= maxRows) {
                         // true ENDS the walk, not just the storing - time is
                         // the resource the slot budget actually spends.
                         overflowed = true;
                         return true;
                     }
                     if (snmp.isVarbindError(vb as never)) continue;
+                    // PAST THE END OF WHAT WAS ASKED FOR - a walk across
+                    // columns reaching the one after its last. A clean end,
+                    // decided before the guards below: it is not a stall.
+                    if (sink.put(vb)) return true;
                     sawData = true;
-                    const suffix = vb.oid.startsWith(baseOid + '.')
-                        ? vb.oid.slice(baseOid.length + 1)
-                        : vb.oid;
-                    out.set(suffix, coerce(vb));
                 }
-                if (sawData && out.size === before) {
+                if (sawData && sink.size() === before) {
                     stalled = true;
                     return true;
                 }
@@ -347,7 +366,7 @@ export function walk(
                 // consecutive batches with no data and no growth is that
                 // loop caught at its first repetition; a genuine end still
                 // ends the walk through the done callback as before.
-                if (!sawData && out.size === before) {
+                if (!sawData && sink.size() === before) {
                     emptyBatches++;
                     if (emptyBatches >= 2) { stalled = true; return true; }
                 } else {
@@ -365,24 +384,107 @@ export function walk(
                     // are missing from discovery, and a device quietly losing
                     // half its interfaces is worse than a failed poll.
                     console.warn(new Date().toISOString(),
-                        `[snmp] walk of ${baseOid} hit the ${maxRows} row cap and was truncated`);
+                        `[snmp] walk of ${what} hit the ${maxRows} row cap and was truncated`);
                 }
                 if (stalled) {
                     // Partial truth, loudly named - the overflow precedent.
                     // What was collected before the cycle is real data; the
                     // freed poll slot is the fix.
                     console.warn(new Date().toISOString(),
-                        `[snmp] walk of ${baseOid} STOPPED: `
+                        `[snmp] walk of ${what} STOPPED: `
                         + (emptyBatches >= 2
                             ? 'the agent answered only NoSuchInstance past the end of its tree '
                               + '(no endOfMibView - net-snmp agents do this) '
                             : 'the agent re-delivered already-seen OIDs (cycling or non-advancing) ')
-                        + `after ${out.size} row(s)`);
+                        + `after ${sink.size()} row(s)`);
                 }
-                resolve(out);
+                resolve();
             },
         );
     });
+}
+
+/**
+ * Walk a subtree. Resolves to a Map of index-suffix to value, where the suffix
+ * is whatever follows the base OID - for an ifTable column that is the ifIndex.
+ */
+export function walk(
+    session: Session, baseOid: string, maxRows = CONFIG.snmpWalkMaxRows,
+    deadlineMs = CONFIG.snmpWalkDeadlineMs,
+): Promise<Map<string, SnmpValue>> {
+    const out = new Map<string, SnmpValue>();
+    return guardedWalk(session, baseOid, maxRows, deadlineMs, {
+        size: () => out.size,
+        put: (vb) => {
+            const suffix = vb.oid.startsWith(baseOid + '.')
+                ? vb.oid.slice(baseOid.length + 1)
+                : vb.oid;
+            out.set(suffix, coerce(vb));
+            return false;
+        },
+    }, (feed, done) => (session.inner as NetSnmpSession).subtree(baseOid, feed, done)).then(() => out);
+}
+
+/** Rows asked for in one request by walkColumns, for each column it spans. */
+export const ROWS_PER_REQUEST = 16;
+
+/**
+ * Walk ADJACENT columns of one table in a single conversation. Resolves to
+ * one Map per column, in the order given, keyed like walk()'s.
+ *
+ * WHY: a walk of one column costs a request for every twenty rows AND one
+ * more to find the end, and the poll made one such walk per column. A
+ * table's columns follow each other in the agent's tree - all of column 7,
+ * then all of 8, then 9 - so a walk that starts at the first and stops when
+ * it leaves the last reads all of them and pays for the end once. Asking
+ * for more rows a request, in step with the columns spanned, keeps the same
+ * rows of each column per request; an agent that answers with fewer than it
+ * was asked for (it may, by its own message size) only costs more requests,
+ * never a wrong answer. Measured in SLICE-LINK-BOUNCE-PLAN.md: reading
+ * ifLastChange as a seventeenth walk cost the poll 6.5%, and this is what
+ * paid for it.
+ *
+ * SIXTEEN ROWS A COLUMN, NOT TWENTY (ROWS_PER_REQUEST). Three columns of
+ * status at twenty rows each is a reply of about 1.3 kB, and with SNMPv3's
+ * envelope and three-byte ifIndexes that passes 1,472 bytes - one Ethernet
+ * frame's worth of UDP. A reply that has to be fragmented is a reply a
+ * tunnel or a firewall can lose, and a walk that loses replies is a poll
+ * that fails. Forty-eight small varbinds stay well inside one frame.
+ *
+ * A column the agent does not serve is simply skipped by its tree: the
+ * Map for it comes back empty. The columns must be consecutive - a gap
+ * would end the walk at the column inside it.
+ *
+ * The guards are guardedWalk's, and so walk()'s: the row cap (per column
+ * spanned), the progress guard, and the deadline (per column spanned).
+ */
+export function walkColumns(
+    session: Session, entryOid: string, columns: number[], maxRows = CONFIG.snmpWalkMaxRows,
+    deadlineMs = CONFIG.snmpWalkDeadlineMs,
+): Promise<Array<Map<string, SnmpValue>>> {
+    const first = columns[0];
+    if (first === undefined || columns.some((c, i) => !Number.isInteger(c) || c !== first + i)) {
+        return Promise.reject(new Error(`walkColumns needs consecutive columns, got [${columns.join(', ')}]`));
+    }
+    const outs = columns.map(() => new Map<string, SnmpValue>());
+    const byColumn = new Map(columns.map((c, i) => [String(c), outs[i] as Map<string, SnmpValue>]));
+    const prefix = entryOid + '.';
+    let stored = 0;
+    return guardedWalk(session, `${entryOid} columns ${first}-${first + columns.length - 1}`,
+        maxRows * columns.length, deadlineMs * columns.length, {
+            size: () => stored,
+            put: (vb) => {
+                if (!vb.oid.startsWith(prefix)) return true;
+                const dot = vb.oid.indexOf('.', prefix.length);
+                const out = dot < 0 ? undefined : byColumn.get(vb.oid.slice(prefix.length, dot));
+                if (out === undefined) return true;
+                const suffix = vb.oid.slice(dot + 1);
+                if (!out.has(suffix)) stored++;
+                out.set(suffix, coerce(vb));
+                return false;
+            },
+        }, (feed, done) => (session.inner as NetSnmpSession).walk(
+            `${entryOid}.${first}`, ROWS_PER_REQUEST * columns.length, feed, done)).then(() => outs);
 }
 
 /**
@@ -405,18 +507,26 @@ export function walk(
  */
 export async function walkMany(
     session: Session, baseOids: string[], conc = CONFIG.snmpWalkConcurrency,
+    /** Other conversations on this session that must share the SAME bound -
+     *  a walk across columns (walkColumns) beside the single ones. They run
+     *  first: the longest conversation should not start last. */
+    alongside: Array<() => Promise<void>> = [],
 ): Promise<Array<Map<string, SnmpValue>>> {
     const out: Array<Map<string, SnmpValue>> = new Array(baseOids.length);
+    const jobs: Array<() => Promise<void>> = [
+        ...alongside,
+        ...baseOids.map((oid, i) => async (): Promise<void> => { out[i] = await walk(session, oid); }),
+    ];
     let next = 0;
     const runner = async (): Promise<void> => {
-        while (next < baseOids.length) {
-            const i = next;
+        while (next < jobs.length) {
+            const job = jobs[next] as () => Promise<void>;
             next += 1;
-            out[i] = await walk(session, baseOids[i]);
+            await job();
         }
     };
     await Promise.all(Array.from(
-        { length: Math.max(1, Math.min(conc, baseOids.length)) }, runner));
+        { length: Math.max(1, Math.min(conc, jobs.length)) }, runner));
     return out;
 }
 

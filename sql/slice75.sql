@@ -1,0 +1,38 @@
+-- Slice 75 (2026-11-13): what stood in for telling anyone about an alert.
+-- IDEAS-2026-11-12.md, the alerts report's "held by a window" column.
+--
+-- Three things can waive an alert's notifications for good: it raised and
+-- cleared inside a maintenance window, or under a notify policy, or under a
+-- group alert that named it. Each is decided by the notify pass, which then
+-- marks the clear as settled - and until now recorded nothing about WHY. The
+-- row read "raise never delivered, clear settled" for all three, and the
+-- only way to say afterwards that a window had held it was to ask which
+-- windows cover that moment TODAY. A window cancelled early is deleted, a
+-- repeating one can be removed, and one made since reads as having covered
+-- nights it never did; the first of those is what an operator does every
+-- time a patch finishes ahead of its window.
+--
+-- held_by is the reason, written by the statement that decides it
+-- (OPS.settleInWindowClears, settleUnderPolicyClears,
+-- settleGroupCoveredClears):
+--
+--   'maintenance'  cleared inside a window, its raise never delivered
+--   'policy'       the same under a notify policy
+--   'group'        the same under a group alert that stood in for it
+--   ''             nothing has stood in for it - every row made from now on
+--                  starts here
+--   NULL           a row from before this column: unknown, and the report
+--                  falls back to the windows on record, as it says
+--
+-- NO DEFAULT ON THE ADD, AND ONE SET AFTER, on purpose: the rows that exist
+-- stay NULL (their reason was never recorded and is not guessed here), and
+-- every row inserted afterwards is '' without either of the two statements
+-- that insert alerts having to know. On a fresh install the table is empty
+-- when this runs, so no row is ever NULL. Both statements are no-ops the
+-- second time.
+--
+-- No check constraint: the three writers are one file's three statements,
+-- and a constraint cannot be added twice without a block of its own.
+
+ALTER TABLE alerts ADD COLUMN IF NOT EXISTS held_by text;
+ALTER TABLE alerts ALTER COLUMN held_by SET DEFAULT '';

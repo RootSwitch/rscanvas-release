@@ -27,7 +27,7 @@ const hb = (thread: string) => ({
 
 const collector = {
     thread: 'collector', polls: 1200, failures: 7, discovered: 3,
-    samplesWritten: 50000, writeFailures: 0, pendingSamples: 42,
+    samplesWritten: 50000, writeFailures: 0, samplesShed: 0, samplesRefused: 0, pendingSamples: 42,
     inFlight: 5, inFlightDown: 1, concurrency: 24, downConcurrency: 4,
     skippedNoSlot: 0, asyncErrors: 0, lastWriteMs: 9,
     pollLagP50Ms: 120, pollLagP95Ms: 700, pollLagMaxMs: 1500,

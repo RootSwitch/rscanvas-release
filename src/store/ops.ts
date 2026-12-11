@@ -15,10 +15,12 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import copyFrom from 'pg-copy-streams';
 import { CONFIG } from '../config.ts';
-import { laneQuery, onLane, type Outcome } from './pool.ts';
+import { laneQuery, onLane, type Outcome, type Refused, type Timing } from './pool.ts';
 import { copyChunks, copyLine, stripNul } from './copy.ts';
 import { measurement, smallint, int4, int8, boundedJson } from './bounds.ts';
 import type { Clause } from '../search/grammar.ts';
+import { barFrame, fillBars, type BarFrame } from '../search/bars.ts';
+import { planCountBars, countableShape } from '../syslog/logcounts.ts';
 import { DOWN_OUTCOMES, OUTCOME, type OutcomeName } from '../checks/model.ts';
 import { SINGLE_WINDOW_S } from '../alerts/tempchange.ts';
 
@@ -35,11 +37,27 @@ const SVC_DOWN_CODES = [...DOWN_OUTCOMES].map((n) => OUTCOME[n]).join(', ');
 const SVC_KNOWN_CODES = (Object.keys(OUTCOME) as OutcomeName[])
     .filter((n) => n !== 'ours').map((n) => OUTCOME[n]).join(', ');
 
+/**
+ * A row of the link record that is a DROP (sql/slice71.sql, alerts/
+ * linkflap.ts): a bounce - the same state at the polls either side, changed
+ * between them - or a change that left "up" (ifOperStatus 1), which a poll
+ * saw. Not a change an admin made, not a link coming back, not a change
+ * whose states are unknown. Once, for the scan's count and the advisor's
+ * replay of it.
+ */
+const linkDropSql = (l: string): string =>
+    `(${l}.kind = 'bounce' OR (${l}.kind = 'change' AND ${l}.from_oper = 1 AND ${l}.to_oper <> 1))`;
+
+/** A check's own interval in seconds, guarded: a hand-edited definition
+ *  costs that check its freshness, never a statement. */
+const probeIntervalSql = (e: string): string =>
+    `(CASE WHEN ${e}.extra->>'intervalS' ~ '^[0-9]{1,6}$' THEN (${e}.extra->>'intervalS')::int ELSE 60 END)`;
+
 /** A check's last run is recent enough to stand: three of its OWN intervals.
  *  Guarded, because a hand-edited definition must cost that one check its
  *  freshness, never the statement. */
 const probeFresh = (e: string): string => `(${e}.lv_ts IS NOT NULL AND ${e}.lv_ts > now() - make_interval(secs =>
-        3 * CASE WHEN ${e}.extra->>'intervalS' ~ '^[0-9]{1,6}$' THEN (${e}.extra->>'intervalS')::int ELSE 60 END))`;
+        3 * ${probeIntervalSql(e)}))`;
 
 /** One check's state as the outside-services group counts it: 'down' (not
  *  serving), 'up' (answered - even with the wrong content, which still
@@ -1135,6 +1153,59 @@ const ALERT_FIELD_SQL = (k: string): string => `(CASE ${k}
     WHEN 'svc-down' THEN 'svc' WHEN 'svc-content' THEN 'svc' WHEN 'svc-ms' THEN 'svc' WHEN 'svc-cert' THEN 'svc'
     END)`;
 
+/**
+ * A SENSOR'S READING THE ALERT SCAN CANNOT JUDGE (slice 76), as one SQL
+ * test over its kind and its two values: no value at all, or - for memory
+ * and a filesystem, which the scan judges as used over total - no total to
+ * divide by. It is alertScanSensors' own `value IS NULL`, written once so
+ * the statement that counts blank polls (updateLastValuesBatch) and the
+ * scan that freezes on them cannot come to mean different things;
+ * tools/test-scratch-db.ts holds the two against each other.
+ */
+export const sensorBlankSql = (kind: string, v0: string, v1: string): string =>
+    `(${v0} IS NULL OR (${kind} IN ('fs', 'mem') AND coalesce(${v1}, 0) <= 0))`;
+
+/**
+ * WHAT THE ALERT SCAN JUDGES A SENSOR BY, as SQL over its kind and its two
+ * values - written once, for the scan's read of the last values
+ * (alertScanSensors) and the threshold advisor's read of the stored samples
+ * (advisorSeries), so a level is replayed against the number it is judged
+ * against. Thresholds are in the units an operator thinks in: a filesystem
+ * and memory are PERCENT (warn 85, crit 95) and stored as used and total, so
+ * the percent is made here; everything else is its value.
+ */
+export const sensorValueSql = (kind: string, v0: string, v1: string): string => `
+    CASE WHEN ${kind} IN ('fs', 'mem')
+              THEN CASE WHEN ${v1} > 0
+                        THEN round((100 * ${v0} / ${v1})::numeric, 1)::float8
+                        ELSE NULL END
+         ELSE ${v0} END`;
+
+/** The collector's word for a sensor kind as the rules engine's. The
+ *  mismatch is silent - evaluate() skips a kind it does not know with no
+ *  error, so a whole class of sensor would never alert - and is mapped here. */
+export const sensorKindSql = (kind: string): string =>
+    `CASE ${kind} WHEN 'fs' THEN 'disk' WHEN 'gauge' THEN 'util' ELSE ${kind} END`;
+
+/** A sensor reading's unit, as its alert carries it. */
+export const sensorUnitSql = (a: string): string => `
+    CASE ${a}.kind WHEN 'fs' THEN '%' WHEN 'mem' THEN '%' WHEN 'cpu' THEN '%'
+                   WHEN 'gauge' THEN '%' WHEN 'battery' THEN '%'
+                   WHEN 'temp' THEN 'C' WHEN 'fan' THEN 'rpm'
+                   WHEN 'runtime' THEN 's' WHEN 'power' THEN 'W'
+                   ELSE coalesce(${a}.extra->>'unit', '') END`;
+
+/**
+ * THE TRUSTED SPEED of an interface, the one utilization is a share of: an
+ * operator's override outranks the advertised speed, and an advertised
+ * speed convicted of being fiction is NULL - no utilization rule at all
+ * (src/collector/speedtrust.ts). Once, for the scan and the advisor.
+ */
+export const trustedSpeedSql = (a: string): string => `
+    CASE WHEN ${a}.speed_override_bps > 0 THEN ${a}.speed_override_bps
+         WHEN ${a}.speed_untrusted THEN NULL
+         ELSE ${a}.speed_bps END::float8`;
+
 export const OPS = {
     /**
      * Bounded syslog search, on the heavy lane. The realistic investigation:
@@ -1176,6 +1247,295 @@ export const OPS = {
               FROM messages
              WHERE ${built.conditions.join('\n               AND ')}`, built.values);
     },
+
+    /**
+     * The same count, by time: the Logs page's bars (SLICE-LOG-RATE-PLAN.md
+     * step 1). ONE statement in place of countMessages for a search - the
+     * same filter, the same lane, the same refusals - so the total is the
+     * bars' sum rather than a second number that could disagree with them.
+     * countMessages stays for export admission, which wants the number
+     * alone.
+     *
+     * WHAT IT COSTS OVER THE COUNT, measured on the lab's table (2.1M rows
+     * in the window, 2026-11-12): nothing where the filter is the work - an
+     * app and a severity x1.02, text within a host x1.07 - and x1.3 to x1.8
+     * where the count is an index-only scan with nothing to do per row (one
+     * host, one sender, no filter at all: 196 ms against 108). The grouping
+     * is the difference, and date_bin is what keeps it there: the first
+     * version cut bars with floor(extract(epoch) / width), numeric
+     * arithmetic on every row, and cost x2.7 to x5.7.
+     *
+     * The frame comes from the window buildWhere SETTLED ON, not the one
+     * asked for: after:/before: clauses narrow it, and bars cut for the
+     * wider window would draw empty time the search never looked at.
+     * src/search/bars.ts says why the edges are cut on the clock: a bar
+     * starts where (its epoch second + the zone's offset) is a whole
+     * multiple of the width, which is date_bin from an origin of minus the
+     * offset.
+     */
+    countMessagesByTime: async (f: SearchFilters, tzMin: number): Promise<
+        {
+            ok: true; from: Date; to: Date; frame: BarFrame; counts: number[]; total: string; timing: Timing;
+            /** Where the numbers came from: the lines counted, or the counts kept of them. */
+            via: 'scan' | 'counts';
+        }
+        | Refused | SearchRefusal
+    > => {
+        const coverage = await trgmCoverage('heavy');
+        if (!Array.isArray(coverage)) return coverage;
+        const built = buildWhere(f, coverage);
+        if ('ok' in built) return built;
+        // buildWhere binds the window first: $1 is its start, $2 its end
+        // (tools/test-log-bars.ts holds that order).
+        const from = built.values[0] as Date;
+        const to = built.values[1] as Date;
+        const frame = barFrame(from, to, tzMin);
+
+        // WHERE THE COUNT IS ALREADY KEPT, READ IT (sql/slice74.sql; step 2
+        // of the plan). With no filter but the window and a sender, grouping
+        // the lines was the whole cost - 1.3 to 1.7 times the plain count,
+        // step 1's missed line - and the answer is sitting in log_counts,
+        // counted from this same table a closed minute at a time. So the
+        // closed whole minutes come from there and the rest of the window,
+        // the part minute it starts in and everything not yet closed, is
+        // counted from the lines as before: exact in any state the counts
+        // are in, since what they do not cover is never asked of them.
+        // planCountBars holds the conditions. A state row that cannot be
+        // read, or a refusal here, falls through to the count below.
+        if (countableShape(f) && frame.sec >= 60) {
+            const st = await laneQuery<{ since: Date; exact_through: Date }>('heavy',
+                'SELECT since, exact_through FROM log_count_state');
+            const row = st.ok ? st.rows[0] : undefined;
+            const oldestDay = coverage.reduce<string | null>((m, c) => (m === null || c.day < m ? c.day : m), null);
+            const plan = planCountBars(f, from, to, frame.sec,
+                row === undefined ? null : { since: row.since, exactThrough: row.exact_through }, oldestDay);
+            if (plan !== null) {
+                const ip = f.sourceIp === undefined ? null : f.sourceIp;
+                const v: unknown[] = [from, to, plan.fm, plan.cend, tzMin * 60, frame.sec];
+                if (ip !== null) v.push(ip);
+                const w = 'make_interval(secs => ($6::int)::double precision)';
+                const o = 'to_timestamp((-($5::int))::double precision)';
+                // 0.0.0.0 is where lines with no source are counted: a
+                // sender filter never matched those in messages either.
+                const ipCounts = ip === null ? '' : "AND source_ip <<= $7::inet AND source_ip <> '0.0.0.0'::inet";
+                const ipLines = ip === null ? '' : 'AND source_ip <<= $7::inet';
+                const kept = await laneQuery<{ b: string; n: string }>('heavy', `
+                    WITH parts AS (
+                        SELECT date_bin(${w}, minute, ${o}) AS bin, sum(stored)::bigint AS n
+                          FROM log_counts
+                         WHERE minute >= $3 AND minute < $4 AND stored IS NOT NULL ${ipCounts}
+                         GROUP BY 1
+                        UNION ALL
+                        SELECT date_bin(${w}, ts, ${o}), count(*)
+                          FROM messages WHERE ts >= $1 AND ts < $3 ${ipLines} GROUP BY 1
+                        UNION ALL
+                        SELECT date_bin(${w}, ts, ${o}), count(*)
+                          FROM messages WHERE ts >= $4 AND ts < $2 ${ipLines} GROUP BY 1
+                    )
+                    SELECT ((extract(epoch FROM bin)::bigint + $5::int) / $6::int)::text AS b, sum(n)::text AS n
+                      FROM parts GROUP BY bin`, v);
+                if (kept.ok) {
+                    const filled = fillBars(frame, kept.rows);
+                    return {
+                        ok: true, from, to, frame, counts: filled.counts,
+                        total: String(filled.total + filled.strays), timing: kept.timing, via: 'counts',
+                    };
+                }
+            }
+        }
+
+        const values = [...built.values, tzMin * 60, frame.sec];
+        const off = `$${values.length - 1}::int`;
+        const sec = `$${values.length}::int`;
+        const r = await laneQuery<{ b: string; n: string }>('heavy', `
+            SELECT ((extract(epoch FROM x.bin)::bigint + ${off}) / ${sec})::text AS b, x.n::text AS n
+              FROM (SELECT date_bin(make_interval(secs => (${sec})::double precision), ts,
+                                    to_timestamp((-(${off}))::double precision)) AS bin,
+                           count(*) AS n
+                      FROM messages
+                     WHERE ${built.conditions.join('\n                       AND ')}
+                     GROUP BY 1) x`, values);
+        if (!r.ok) return r;
+        const filled = fillBars(frame, r.rows);
+        return {
+            ok: true, from, to, frame, counts: filled.counts,
+            total: String(filled.total + filled.strays), timing: r.timing, via: 'scan',
+        };
+    },
+
+    // --- how much each sender logs (sql/slice74.sql) ----------------------------
+
+    /**
+     * Received lines, added to their sender-minutes: ONE statement a flush,
+     * however many senders spoke (src/syslog/logcounts.ts). Summed here too,
+     * so two spellings of one address cannot make the upsert touch a row
+     * twice and fail the whole write.
+     */
+    addLogCounts: (ips: string[], minutes: Date[], counts: number[]) => laneQuery<never>('ingest', `
+        INSERT INTO log_counts (source_ip, minute, received)
+        SELECT t.ip::inet, t.m, sum(t.n)::int
+          FROM unnest($1::text[], $2::timestamptz[], $3::int[]) AS t(ip, m, n)
+         GROUP BY 1, 2
+        ON CONFLICT (source_ip, minute) DO UPDATE SET received = log_counts.received + EXCLUDED.received`,
+    [ips, minutes, counts]),
+
+    /** How far the stored counts reach: one row, or none before the first start. */
+    logCountState: () => laneQuery<{ since: Date; exact_through: Date }>('ingest',
+        'SELECT since, exact_through FROM log_count_state'),
+
+    /** The first start with counting: both marks at one instant. Never moves an existing row. */
+    initLogCountState: (at: Date) => laneQuery<never>('ingest', `
+        INSERT INTO log_count_state (since, exact_through) VALUES ($1, $1)
+        ON CONFLICT (one) DO NOTHING`, [at]),
+
+    /**
+     * CLOSE [from, to): count the table's lines of those minutes by sender,
+     * store the counts, and move the mark - one statement, so the mark never
+     * says more is counted than is. `from` must be the mark as it stands
+     * (moved = 0 otherwise: somebody else moved it, and the caller reads it
+     * again); the counts written are right either way, being the table's
+     * own. The caller decides `to`, and src/syslog/logcounts.ts closeThrough
+     * is the rule it decides by.
+     *
+     * RECEIVED IS NEVER LEFT BELOW STORED, here or in the two statements
+     * after it: a line in the table was certainly received, so a received
+     * count that is short - the seconds a killed service had not written,
+     * or a spell on a build that did not count - is raised to what the
+     * table shows. The caller writes every received count it still holds
+     * for these minutes FIRST (CloseIo.settleReceived): one written after
+     * the raise would be added on top of it, and the minute would read
+     * more lines than came.
+     */
+    closeLogCounts: (from: Date, to: Date) => laneQuery<{ moved: number; rows: number }>('ingest', `
+        WITH c AS (
+            SELECT coalesce(source_ip, '0.0.0.0'::inet) AS source_ip,
+                   date_bin('1 minute', ts, 'epoch'::timestamptz) AS minute, count(*)::int AS n
+              FROM messages
+             WHERE ts >= $1 AND ts < $2
+             GROUP BY 1, 2
+        ), up AS (
+            INSERT INTO log_counts (source_ip, minute, received, stored)
+            SELECT source_ip, minute, n, n FROM c
+            ON CONFLICT (source_ip, minute) DO UPDATE
+               SET stored = EXCLUDED.stored, received = greatest(log_counts.received, EXCLUDED.stored)
+            RETURNING 1
+        ), mv AS (
+            UPDATE log_count_state SET exact_through = $2 WHERE exact_through = $1 RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM mv)::int AS moved, (SELECT count(*) FROM up)::int AS rows`, [from, to]),
+
+    /**
+     * CLOSE [from, to) WITH WHAT THE WORKER HOLDS: the lines it saw
+     * committed, by sender and minute, ADDED to the stored counts, and the
+     * mark moved - one statement. Nothing is added unless the mark is where
+     * the caller believes it is, so an answer that was lost and a retry that
+     * follows cannot add the same lines twice; moved = 0 says so. Added
+     * rather than set, so a line that does reach a closed minute late (a
+     * clock stepped back) still ends up counted.
+     */
+    /*
+     * THE ADD HANGS ON THE MOVE ITSELF (2026-11-28, an outside review). The
+     * gate was a READ of the mark (`ok`), and a read locks nothing: two of
+     * these in flight at one instant both saw the mark where they believed
+     * it, both added, and only then did the second find it had moved
+     * nothing - with the lines counted twice. One service has one closer, so
+     * it took a second instance on the same database to meet it; the
+     * statement's own promise should not depend on that. The add now reads
+     * what the UPDATE of the mark RETURNED: the second statement waits on
+     * that row, finds the mark gone from where it was, moves nothing, and
+     * so adds nothing.
+     */
+    closeLogCountsHeld: (
+        from: Date, to: Date, ips: string[], minutes: Date[], counts: number[],
+    ) => laneQuery<{ moved: number; rows: number }>('ingest', `
+        WITH mv AS (
+            UPDATE log_count_state SET exact_through = $2 WHERE exact_through = $1 RETURNING 1
+        ), up AS (
+            INSERT INTO log_counts (source_ip, minute, received, stored)
+            SELECT t.ip::inet, t.m, sum(t.n)::int, sum(t.n)::int
+              FROM unnest($3::text[], $4::timestamptz[], $5::int[]) AS t(ip, m, n)
+             WHERE EXISTS (SELECT 1 FROM mv)
+             GROUP BY 1, 2
+            ON CONFLICT (source_ip, minute) DO UPDATE
+               SET stored = coalesce(log_counts.stored, 0) + EXCLUDED.stored,
+                   received = greatest(log_counts.received, coalesce(log_counts.stored, 0) + EXCLUDED.stored)
+            RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM mv)::int AS moved, (SELECT count(*) FROM up)::int AS rows`,
+    [from, to, ips, minutes, counts]),
+
+    /**
+     * Count [from, to) again from the table, the mark left where it is: for
+     * minutes already closed whose counts are in doubt (a close whose answer
+     * was lost). Sets what the table holds and clears what it does not.
+     */
+    recountLogCounts: (from: Date, to: Date) => laneQuery<{ rows: number }>('ingest', `
+        WITH c AS (
+            SELECT coalesce(source_ip, '0.0.0.0'::inet) AS source_ip,
+                   date_bin('1 minute', ts, 'epoch'::timestamptz) AS minute, count(*)::int AS n
+              FROM messages
+             WHERE ts >= $1 AND ts < $2
+             GROUP BY 1, 2
+        ), gone AS (
+            UPDATE log_counts l SET stored = NULL
+             WHERE l.minute >= $1 AND l.minute < $2 AND l.stored IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM c WHERE c.source_ip = l.source_ip AND c.minute = l.minute)
+            RETURNING 1
+        ), up AS (
+            INSERT INTO log_counts (source_ip, minute, received, stored)
+            SELECT source_ip, minute, n, n FROM c
+            ON CONFLICT (source_ip, minute) DO UPDATE
+               SET stored = EXCLUDED.stored, received = greatest(log_counts.received, EXCLUDED.stored)
+            RETURNING 1
+        )
+        SELECT ((SELECT count(*) FROM up) + (SELECT count(*) FROM gone))::int AS rows`, [from, to]),
+
+    /**
+     * One device's received lines for its page: bars over [from, to) cut as
+     * the Logs page cuts them, the lines since `lastFrom`, and the address
+     * they are counted under. By the device's address, as its logs link is.
+     */
+    deviceLogCounts: (
+        name: string, from: Date, to: Date, sec: number, offSec: number, lastFrom: Date,
+    ) => laneQuery<{ k: string; b: string | null; n: string | null }>('interactive', `
+        WITH d AS (SELECT host FROM devices WHERE name = $1)
+        SELECT 'bar' AS k, ((extract(epoch FROM x.bin)::bigint + $5::int) / $4::int)::text AS b, x.n::text AS n
+          FROM (SELECT date_bin(make_interval(secs => ($4::int)::double precision), c.minute,
+                                to_timestamp((-($5::int))::double precision)) AS bin,
+                       sum(c.received) AS n
+                  FROM log_counts c JOIN d ON c.source_ip = d.host
+                 WHERE c.minute >= $2 AND c.minute < $3
+                 GROUP BY 1) x
+        UNION ALL
+        SELECT 'last', NULL, coalesce(sum(c.received), 0)::text
+          FROM log_counts c JOIN d ON c.source_ip = d.host
+         WHERE c.minute >= $6
+        UNION ALL
+        -- The minute before lastFrom: the oldest of the log-rate rule's
+        -- window, of which the page takes the same share the scan does
+        -- (alerts/lograte.ts windowLines), so the two show one number.
+        SELECT 'oldest', NULL, coalesce(sum(c.received), 0)::text
+          FROM log_counts c JOIN d ON c.source_ip = d.host
+         WHERE c.minute = $6::timestamptz - interval '1 minute'
+        UNION ALL
+        SELECT 'address', host(d.host), NULL FROM d`, [name, from, to, sec, offSec, lastFrom]),
+
+    /**
+     * Counts kept exactly as long as the lines: everything before the
+     * oldest message partition goes. Not by an age of its own - retention in
+     * its dry run keeps lines past their date, and their counts with them.
+     * No partition at all deletes nothing.
+     */
+    pruneLogCounts: () => laneQuery<{ n: string }>('jobs', `
+        WITH gone AS (
+            DELETE FROM log_counts
+             WHERE minute < (SELECT min(right(c.relname, 8)::date)::timestamp AT TIME ZONE 'UTC'
+                               FROM pg_inherits i
+                               JOIN pg_class c ON c.oid = i.inhrelid
+                              WHERE i.inhparent = 'messages'::regclass
+                                AND c.relname ~ '^messages_[0-9]{8}$')
+            RETURNING 1
+        ) SELECT count(*)::text AS n FROM gone`),
 
     // --- run verification ----------------------------------------------------
     //
@@ -1301,6 +1661,8 @@ export const OPS = {
         sys_object_id: string | null;
         os_version: string | null;
         identity_ts: Date | null;
+        /** Slice 78: the last attempt at the serial; null = never asked. */
+        serial_ts: Date | null;
         os_summary: string | null;
     }>('collector', `
         -- host(), NOT host::text. Casting an inet to text keeps the netmask,
@@ -1319,7 +1681,7 @@ export const OPS = {
                -- time to it and never compares its wall clock with ours.
                uptime_s,
                extract(epoch FROM now() - last_seen_ts)::float8 AS since_seen_s,
-               sys_object_id, os_version, identity_ts, os_summary
+               sys_object_id, os_version, identity_ts, serial_ts, os_summary
           FROM devices
          WHERE enabled = true
            -- Slice 35: a ping-only device has no agent, so polling it buys
@@ -1438,7 +1800,7 @@ export const OPS = {
         -- schedules at this moment - slice62.sql says why not at delivery.
         WITH cur AS (
             SELECT id, name, location, application, os_summary, hw_model, fw_version,
-                   sys_descr, sys_object_id, os_version
+                   sys_descr, sys_object_id, os_version, serial
               FROM devices WHERE id = $1::bigint
         ),
         -- WHAT THE AGENT SAID, against what it said last time (2026-10-21).
@@ -1451,13 +1813,23 @@ export const OPS = {
         -- otherwise the new words are stored and nothing is recorded. The
         -- price: a part swapped for one the agent describes identically, with
         -- the same object ID, is not recorded (KNOWN-ISSUES). The boot
-        -- firmware is the agent's own string, so it is compared as it is.
+        -- firmware is the agent's own string, so it is compared as it is -
+        -- and so is the serial number (slice 78): a unit replaced at the same
+        -- address, or a stack's member swapped, is the one way it moves.
+        --
+        -- A VERSION READ FOR THE FIRST TIME IS NOT A MOVE (2026-11-14). A
+        -- release that learns to read a family's version - an ISS switch's,
+        -- whose OS until then was its one-word description - gives every
+        -- such device new words and a first version on the same poll, and
+        -- the agent reported nothing new. Only a version that replaces a
+        -- stored one moved.
         moved AS (
             SELECT ($4::text IS NOT NULL AND $4::text IS DISTINCT FROM cur.sys_descr)
                    OR ($17::jsonb->>'sysObjectId' IS NOT NULL
                        AND $17::jsonb->>'sysObjectId' IS DISTINCT FROM cur.sys_object_id) AS agent,
                    ($17::jsonb->>'osVersion' IS NOT NULL
-                       AND $17::jsonb->>'osVersion' IS DISTINCT FROM cur.os_version) AS version
+                       AND cur.os_version IS NOT NULL
+                       AND $17::jsonb->>'osVersion' <> cur.os_version) AS version
               FROM cur
         ),
         -- THE CHANGE RECORD (sql/slice66.sql), in the statement that stores
@@ -1477,7 +1849,8 @@ export const OPS = {
               FROM cur, moved
               CROSS JOIN LATERAL (VALUES ('os', cur.os_summary, $18::text, moved.agent OR moved.version),
                                          ('hardware', cur.hw_model, $17::jsonb->>'hwModel', moved.agent),
-                                         ('firmware', cur.fw_version, $17::jsonb->>'fwVersion', true)) AS c(field, old, new, reported)
+                                         ('firmware', cur.fw_version, $17::jsonb->>'fwVersion', true),
+                                         ('serial', cur.serial, $17::jsonb->>'serial', true)) AS c(field, old, new, reported)
              WHERE $2 AND c.reported AND c.old IS NOT NULL AND c.new IS NOT NULL AND c.old <> c.new
                AND (SELECT count(*) FROM device_changes x
                      WHERE x.device_id = cur.id AND x.field = c.field AND x.ts > now() - interval '1 day') < 20
@@ -1530,7 +1903,11 @@ export const OPS = {
                sys_descr    = coalesce($4, sys_descr),
                sys_location = coalesce($5, sys_location),
                inventory_ts = CASE WHEN $6 THEN now() ELSE inventory_ts END,
-               cpu_model    = coalesce($7, cpu_model),
+               -- A name replaces, no answer keeps, and '' - the agent
+               -- answered and named no processor ("Unknown Processor
+               -- Type", collector/identity.ts processorName) - clears what
+               -- an earlier build stored (2026-11-24).
+               cpu_model    = CASE WHEN $7 = '' THEN NULL ELSE coalesce($7, cpu_model) END,
                -- Slice 66: the identity, kept when a read did not answer;
                -- identity_ts stamps the ATTEMPT, as inventory_ts does.
                os_summary    = CASE WHEN $2 THEN coalesce($18::text, os_summary) ELSE os_summary END,
@@ -1540,6 +1917,11 @@ export const OPS = {
                fw_version    = coalesce($17::jsonb->>'fwVersion', fw_version),
                fw_upgrade    = coalesce($17::jsonb->>'fwUpgrade', fw_upgrade),
                identity_ts   = CASE WHEN $17::jsonb IS NOT NULL THEN now() ELSE identity_ts END,
+               -- Slice 78: the agent's serial, kept when a read did not
+               -- answer; serial_ts stamps the attempt, its own stamp because
+               -- a build before this one stamps identity_ts and reads none.
+               serial        = coalesce($17::jsonb->>'serial', serial),
+               serial_ts     = CASE WHEN $17::jsonb IS NOT NULL THEN now() ELSE serial_ts END,
                change_seen_ts = CASE WHEN EXISTS (SELECT 1 FROM change) THEN now() ELSE change_seen_ts END,
                change_planned = coalesce((SELECT bool_and(planned) FROM change), change_planned),
                -- Slice 32: the GUESS only. The override beside it is the
@@ -1970,6 +2352,98 @@ export const OPS = {
          ORDER BY d.name`, [fromDay, toDay, tz, frontier]),
 
     /**
+     * THE ALERTS REPORT'S INCIDENTS (IDEAS-2026-10-15 item 5's companion,
+     * IDEAS-2026-11-12): every alert RAISED in the period, one row each,
+     * newest first; the arithmetic is src/reports/alerts.ts. Local days in
+     * the caller's zone, and the raise's own local day and minute, so the
+     * arithmetic never converts a time.
+     *
+     *   told      the raise was delivered: the row says so AND the log
+     *             holds a delivered message for it that is not its clear.
+     *             The row alone is not enough. With no channel set - or
+     *             routes that name nobody - dispatchEvent attempts nothing
+     *             and marks the raise settled, so that a channel configured
+     *             later owes no backlog (notify.ts); production's first two
+     *             days, before its relay was set, are 41 such rows. That is
+     *             "nothing was owed", not "somebody was told". The log is
+     *             pruned by age (logDays, the alert retention), so a raise
+     *             from before its reach has only the row to go by.
+     *   held      a maintenance window held it: what the clear settlement
+     *             recorded when it waived the clear (held_by, slice 75). A
+     *             row from before that record has none, and is judged the
+     *             way the settlement judged it - cleared, raise never
+     *             delivered, inside a window at its clear - against the
+     *             windows on record now.
+     *   messages  notifications delivered for it, of any event; failed, the
+     *             attempts that were not.
+     *
+     * An incident is counted where it RAISED: one raised before the period
+     * and still open in it is not here. Alerts are thousands of rows, not
+     * millions (the flap report's argument), so this reads them by time
+     * with no index of its own; the limit bounds what a year of a large
+     * fleet's history can hand the main thread, and the caller asks for one
+     * more than it will show to know that it was reached.
+     */
+    alertsReport: (fromDay: string, toDay: string, tz: string, limit: number, logDays: number) => laneQuery<{
+        id: string; alert_key: string; kind: string; host: string | null; label: string; severity: string;
+        day: string; minute: number; open_s: number | null;
+        told: boolean; held: boolean; messages: number; failed: number;
+    }>('interactive', `
+        WITH b AS (
+            SELECT ($1::date)::timestamp AT TIME ZONE $3 AS lo,
+                   ($2::date + 1)::timestamp AT TIME ZONE $3 AS hi
+        )
+        ${alertIncidentSql('$3', '$5')}
+          CROSS JOIN b
+         WHERE alerts.raised_ts >= b.lo AND alerts.raised_ts < b.hi
+         ORDER BY alerts.raised_ts DESC, alerts.id DESC
+         LIMIT $4`, [fromDay, toDay, tz, limit, logDays]),
+
+    /**
+     * ONE ALERT'S RAISES over its last `days` local days, oldest first, for
+     * the window its page may offer (src/alerts/window-offer.ts): the local
+     * day and minute each raised, in the zone of whoever is reading - the
+     * zone a window made from that page is kept in - how long it was open,
+     * and whether it fell inside a maintenance window ON RECORD NOW
+     * (alertInMaintenanceAt, the report's own expression: a repeating
+     * window made since reads as covering earlier nights, which is the
+     * question - "does a window already hold this?").
+     *
+     * Every incident of the key, cleared or open. Alerts are thousands of
+     * rows; the limit is against a key that raised without end.
+     */
+    alertKeyRaises: (alertKey: string, tz: string, days: number) => laneQuery<{
+        day: string; minute: number; open_s: number | null; covered: boolean;
+    }>('interactive', `
+        SELECT to_char(alerts.raised_ts AT TIME ZONE $2, 'YYYY-MM-DD') AS day,
+               (extract(hour FROM alerts.raised_ts AT TIME ZONE $2) * 60
+                + extract(minute FROM alerts.raised_ts AT TIME ZONE $2))::int AS minute,
+               extract(epoch FROM alerts.cleared_ts - alerts.raised_ts)::float8 AS open_s,
+               ${alertInMaintenanceAt('alerts.raised_ts')} AS covered
+          FROM alerts
+         WHERE alerts.alert_key = $1 AND alerts.raised_ts IS NOT NULL
+           AND (alerts.raised_ts AT TIME ZONE $2)::date > (now() AT TIME ZONE $2)::date - $3::int
+         ORDER BY alerts.raised_ts
+         LIMIT 2000`, [alertKey, tz, Math.max(1, Math.floor(days))]),
+
+    /**
+     * The repeating windows that hold one device: its own, its location's
+     * and its application's. For the alert page to name them where one
+     * already holds an alert that keeps its hour.
+     */
+    deviceSchedules: (device: string) => laneQuery<{
+        scope: string; target: string; days: number[]; start_time: string; minutes: number; tz: string;
+    }>('interactive', `
+        SELECT s.scope, s.target, s.days::int[] AS days, to_char(s.start_time, 'HH24:MI') AS start_time,
+               s.minutes, s.tz
+          FROM maintenance_schedules s
+          JOIN devices d ON d.name = $1
+         WHERE (s.scope = 'device' AND s.target = d.name)
+            OR (s.scope = 'location' AND s.target = d.location)
+            OR (s.scope = 'application' AND s.target = d.application)
+         ORDER BY s.start_time, s.id`, [device]),
+
+    /**
      * The database's own health, one query, interactive lane. Feeds the
      * isDbSelfHealthy verdicts: wraparound age across ALL databases (the
      * soak's incident lived in a database no app instrument watched), and
@@ -1994,8 +2468,17 @@ export const OPS = {
         id: string; snmp_index: string | null; name: string | null; code: string | null;
         descr: string | null; alias: string | null; speed_bps: number | null;
         speed_untrusted: boolean; speed_override_bps: number | null;
+        /** The speed advertised the last time the port was up, and the speed
+         *  it fell from while it runs slower (sql/slice77.sql,
+         *  src/collector/portchange.ts). */
+        speed_up_bps: number | null; speed_was_bps: number | null;
         tracked: boolean; hc_missing: boolean;
         admin_status: number | null; oper_status: number | null;
+        /** The ifLastChange the last poll stored (src/collector/linkchange.ts);
+         *  text, like the counters - a bigint the driver hands over as a string. */
+        lc_ticks: string | null;
+        /** When that value says the port last changed (sql/slice72.sql). */
+        lc_ts: Date | null;
         /** The rekey planner's generation evidence - see src/collector/rekey.ts. */
         lv_ts: Date | null; lv_stale_since: Date | null;
         prev_ts: Date | null; prev_c0: string | null; prev_c1: string | null;
@@ -2004,7 +2487,8 @@ export const OPS = {
         SELECT id::text AS id, snmp_index, name, code,
                descr, alias, speed_bps::float8 AS speed_bps, admin_status, oper_status,
                speed_untrusted, speed_override_bps::float8 AS speed_override_bps, tracked,
-               hc_missing,
+               speed_up_bps::float8 AS speed_up_bps, speed_was_bps::float8 AS speed_was_bps,
+               hc_missing, lc_ticks::text AS lc_ticks, lc_ts,
                lv_ts, lv_stale_since,
                prev_ts,
                prev_c0::text AS prev_c0, prev_c1::text AS prev_c1, prev_c2::text AS prev_c2,
@@ -2220,6 +2704,10 @@ export const OPS = {
                 const pinned = await client.query<{ id: string }>(`
                     UPDATE entities e SET snmp_index = u.idx, extra = u.extra::jsonb, name = coalesce(u.nm, e.name),
                            tracked = CASE WHEN u.park THEN false ELSE e.tracked END,
+                           -- Slice 76: a parked row's count of blank polls
+                           -- goes with its tracking; a row that only moved
+                           -- keeps its own, and its next reading decides.
+                           lv_blank_polls = CASE WHEN u.park THEN 0 ELSE e.lv_blank_polls END,
                            lv_v0 = CASE WHEN u.park THEN NULL ELSE e.lv_v0 END,
                            lv_v1 = CASE WHEN u.park THEN NULL ELSE e.lv_v1 END
                       FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[], $6::boolean[]) AS u(id, idx, extra, nm, park)
@@ -2313,9 +2801,134 @@ export const OPS = {
                -- poller.js:391 - see src/collector/speedtrust.ts.
                speed_untrusted = CASE WHEN speed_bps IS DISTINCT FROM $5 THEN false
                                       ELSE speed_untrusted END,
+               -- The speed it advertised the last time it was UP
+               -- (sql/slice77.sql): a port that is down reports 0, or its
+               -- last speed, or its maximum, and a drop is judged against
+               -- what it ran at. Kept here, in the write a change of state
+               -- or speed already makes, for every port - so one tracked
+               -- later starts from a current value, not a stale one.
+               speed_up_bps = CASE WHEN $7 = 1 AND $5 > 0 THEN $5 ELSE speed_up_bps END,
                admin_status = $6, oper_status = $7
          WHERE id = $1::bigint`,
         [id, name, descr, alias, int8(speedBps), smallint(adminStatus), smallint(operStatus)]),
+
+    /**
+     * A poll's PORT CHANGES (sql/slice77.sql, src/collector/portchange.ts):
+     * what a tracked port's speed, description or name was and is, recorded,
+     * and the speed it fell from, kept or cleared. ONE statement per device,
+     * and only on a poll where something moved - the steady state does not
+     * call this at all.
+     *
+     * Two sets of parallel arrays. The first is the record: one element a
+     * change, old and new as text. The second is the "was" of the ports
+     * whose own moved: the speed to keep (null clears it), and whether it
+     * fell on this poll - each fall stamps its own time.
+     *
+     * PLANNED is the device's: a maintenance window covering it now, by the
+     * rule the device's own change record uses (recordPoll).
+     *
+     * A RUNAWAY AGENT IS HELD TO TWENTY ROWS A FIELD A PORT A DAY - a radio
+     * whose rate moves on every poll would write 2,880. The "was" still
+     * follows it, and `refused` is how the collector says so. A port of
+     * another device named here by mistake writes nothing.
+     */
+    recordPortChanges: (
+        deviceId: string, ids: string[], fields: string[], olds: string[], news: string[],
+        wasIds: string[], was: Array<number | null>, dropped: boolean[],
+    ) => laneQuery<{ recorded: number; refused: number }>('collector', `
+        WITH dev AS (SELECT id, name, location, application FROM devices WHERE id = $1::bigint),
+             win AS (
+                SELECT EXISTS (SELECT 1 FROM maintenance_active(now()) w, dev
+                                WHERE w.scope = 'all'
+                                   OR (w.scope = 'device' AND w.target = dev.name)
+                                   OR (w.scope = 'location' AND w.target = dev.location)
+                                   OR (w.scope = 'application' AND w.target = dev.application)) AS planned),
+             ev AS (
+                SELECT * FROM unnest($2::bigint[], $3::text[], $4::text[], $5::text[])
+                    AS t(entity_id, field, old_value, new_value)),
+             ins AS (
+                INSERT INTO port_changes (entity_id, device_id, field, old_value, new_value, planned)
+                SELECT ev.entity_id, dev.id, ev.field, ev.old_value, ev.new_value, win.planned
+                  FROM ev CROSS JOIN dev CROSS JOIN win
+                 WHERE EXISTS (SELECT 1 FROM entities e WHERE e.id = ev.entity_id AND e.device_id = dev.id)
+                   AND (SELECT count(*) FROM port_changes x
+                         WHERE x.entity_id = ev.entity_id AND x.field = ev.field
+                           AND x.ts > now() - interval '1 day') < 20
+                RETURNING 1),
+             ref AS (
+                UPDATE entities e
+                   SET speed_was_bps = u.was,
+                       speed_drop_ts = CASE WHEN u.was IS NULL THEN NULL
+                                            WHEN u.dropped THEN now()
+                                            ELSE e.speed_drop_ts END
+                  FROM unnest($6::bigint[], $7::bigint[], $8::boolean[]) AS u(id, was, dropped)
+                 WHERE e.id = u.id AND e.device_id = $1::bigint
+                RETURNING 1)
+        SELECT (SELECT count(*) FROM ins)::int AS recorded,
+               (coalesce(cardinality($2::bigint[]), 0) - (SELECT count(*) FROM ins))::int AS refused,
+               (SELECT count(*) FROM ref)::int AS kept`,
+        [deviceId, ids, fields, olds, news, wasIds, was, dropped]),
+
+    /**
+     * A poll's link changes (sql/slice71.sql, src/collector/linkchange.ts):
+     * the ifLastChange values that moved, stored, and what was concluded
+     * from them, recorded. ONE statement per device, and only on a poll
+     * where something moved - the steady state does not call this at all.
+     *
+     * The arrays are parallel, one element per interface: `ticks` null
+     * leaves that row's stored value alone, `kinds` null records nothing
+     * for it (a first reading, a restart - stored, nothing concluded).
+     * `lcTs` is when the stored value says the port last changed
+     * (sql/slice72.sql), written WITH the value and only with it - null is
+     * a value that gives no time, and replaces a time the row held.
+     *
+     * A RUNAWAY AGENT IS HELD TO A HUNDRED ROWS A PORT A DAY, as the change
+     * record holds one to twenty: an agent whose value moves on every poll
+     * without the port changing would otherwise write 2,880. The stored
+     * value still follows it - one statement a poll for that device - and
+     * the returned `refused` is how the collector says so.
+     */
+    recordLinkChanges: (
+        deviceId: string, ids: string[], ticks: Array<number | null>, upTicks: number | null,
+        kinds: Array<string | null>, fromOper: Array<number | null>, toOper: Array<number | null>,
+        changeTs: Array<Date | null>, lcTs: Array<Date | null>,
+    ) => laneQuery<{ recorded: number; refused: number }>('collector', `
+        WITH u AS (
+            SELECT * FROM unnest(
+                $2::bigint[], $3::bigint[], $5::text[], $6::smallint[], $7::smallint[], $8::timestamptz[],
+                $9::timestamptz[]
+            ) AS t(id, ticks, kind, from_oper, to_oper, change_ts, lc_ts)
+        ),
+        stored AS (
+            UPDATE entities e SET lc_ticks = u.ticks, lc_ts = u.lc_ts
+              FROM u
+             WHERE e.id = u.id AND e.device_id = $1::bigint AND u.ticks IS NOT NULL
+        ),
+        wanted AS (
+            SELECT u.*,
+                   (SELECT count(*) FROM link_events x
+                     WHERE x.entity_id = u.id AND x.ts > now() - interval '1 day') < 100 AS room
+              FROM u JOIN entities e ON e.id = u.id AND e.device_id = $1::bigint
+             WHERE u.kind IS NOT NULL
+        ),
+        ins AS (
+            INSERT INTO link_events (entity_id, device_id, kind, from_oper, to_oper, change_ts, lc_ticks, up_ticks)
+            SELECT id, $1::bigint, kind, from_oper, to_oper, change_ts, ticks, $4::bigint
+              FROM wanted WHERE room
+            RETURNING 1
+        )
+        SELECT (SELECT count(*) FROM ins)::int AS recorded,
+               (SELECT count(*) FROM wanted WHERE NOT room)::int AS refused`,
+        [deviceId, ids, ticks.map(int8), int8(upTicks), kinds,
+            fromOper.map(smallint), toOper.map(smallint), changeTs, lcTs]),
+
+    /** Link-change retention by age (LINK_EVENT_RETENTION_DAYS). */
+    pruneLinkEvents: (days: number) => laneQuery<{ n: string }>('jobs', `
+        WITH gone AS (
+            DELETE FROM link_events
+             WHERE ts < now() - make_interval(days => $1::int)
+            RETURNING 1
+        ) SELECT count(*)::text AS n FROM gone`, [days]),
 
     /**
      * Raw counters and their timestamp, so rates survive a restart. ONE
@@ -2467,6 +3080,14 @@ export const OPS = {
      *
      * unnest() turns seven parallel arrays into rows, so the whole device is one
      * statement with one round trip regardless of interface count.
+     *
+     * AND IT COUNTS A SENSOR'S BLANK POLLS (slice 76, sql/slice76.sql), on
+     * the row version it is writing anyway: one more when this poll's
+     * reading is one the alert scan cannot judge (sensorBlankSql), back to
+     * 0 on any reading. An SNMP sensor only - an interface and a service
+     * check are always 0 here. The poll that writes a sensor's row is one
+     * the device answered, so the count is of answered polls and a device
+     * that was away adds nothing to it.
      */
     updateLastValuesBatch: (
         ids: string[], ts: Date, statuses: Array<number | null>, rtts: Array<number | null>,
@@ -2477,7 +3098,10 @@ export const OPS = {
            SET lv_ts = $2, lv_status = u.status, lv_rtt_ms = u.rtt,
                lv_v0 = u.a0, lv_v1 = u.a1, lv_v2 = u.a2,
                lv_v3 = u.a3, lv_v4 = u.a4, lv_v5 = u.a5,
-               lv_stale_since = NULL
+               lv_stale_since = NULL,
+               lv_blank_polls = CASE WHEN e.kind <> 'if' AND e.source = 'snmp'
+                                          AND ${sensorBlankSql('e.kind', 'u.a0', 'u.a1')}
+                                     THEN e.lv_blank_polls + 1 ELSE 0 END
           FROM (
             SELECT * FROM unnest(
                 $1::bigint[], $3::smallint[], $4::real[],
@@ -2527,6 +3151,30 @@ export const OPS = {
            AND lv_stale_since IS NULL
            AND NOT (id = ANY($2::bigint[]))`,
         [deviceId, freshIds, ts]),
+
+    /**
+     * THE WATCHED SENSORS A POLL DID NOT REACH (slice 76): one more blank
+     * poll each. The batch write above counts a sensor that was asked and
+     * gave nothing; this counts the one that was never asked - the poll's
+     * deadline ended the sensor pass before it, or the pass failed - on a
+     * poll the device did answer. Without it such a sensor keeps its last
+     * reading's age and nothing else, and its rules stay frozen for as
+     * long as that lasts with nobody told.
+     *
+     * Called only when the poll says some went unread (PollResult
+     * .sensorsUnread), so the steady state runs no statement at all. The
+     * predicate is sensorsForDevice's own - the rows the pass would have
+     * read - less the ones this poll wrote.
+     */
+    countUnreadSensors: (deviceId: string, writtenIds: string[]) =>
+        laneQuery('collector', `
+        UPDATE entities
+           SET lv_blank_polls = lv_blank_polls + 1
+         WHERE device_id = $1::bigint
+           AND kind <> 'if' AND source = 'snmp'
+           AND tracked = true AND extra IS NOT NULL
+           AND NOT (id = ANY($2::bigint[]))`,
+        [deviceId, writtenIds]),
 
     // --- the two read shapes compared in slice 4e --------------------------------
 
@@ -2604,18 +3252,31 @@ export const OPS = {
      *
      * The guard is in the SQL rather than in a read-then-write, because a
      * check followed by a delete is a race: two admins deleting each other
-     * concurrently both see two admins and both proceed. The NOT EXISTS runs
-     * inside the same statement, so the second one deletes nothing.
+     * concurrently both see two admins and both proceed.
+     *
+     * AND IT LOCKS WHAT IT READS (2026-11-28, an outside review). One
+     * statement is not enough by itself: this said "the NOT EXISTS runs
+     * inside the same statement, so the second one deletes nothing", and
+     * under READ COMMITTED that is not so. Each statement locks only the
+     * row it deletes and reads the OTHER admin from its own snapshot, so
+     * two that overlap each see the other's target still there and both
+     * commit - no admin left, and no way back but SQL on the box. Shown on a
+     * scratch database with the two held at one instant.
+     *
+     * So the enabled admins are read FOR UPDATE. The second statement waits
+     * on those rows, and when the first commits it reads them again as they
+     * now are - one fewer - and its guard sees the truth. Deleting a viewer
+     * takes the same locks for a moment and loses nothing by it.
      */
     deleteUser: (username: string) => laneQuery<{ username: string }>('interactive',
-        `DELETE FROM users u
+        `WITH admins AS (
+            SELECT id FROM users WHERE role = 'admin' AND disabled = false ORDER BY id FOR UPDATE
+        )
+        DELETE FROM users u
           WHERE u.username = $1
             AND NOT (
                 u.role = 'admin'
-                AND NOT EXISTS (
-                    SELECT 1 FROM users o
-                     WHERE o.role = 'admin' AND o.disabled = false AND o.id <> u.id
-                )
+                AND NOT EXISTS (SELECT 1 FROM admins a WHERE a.id <> u.id)
             )
         RETURNING username`, [username]),
 
@@ -2624,17 +3285,18 @@ export const OPS = {
             'UPDATE users SET password = $2 WHERE username = $1 RETURNING id::text AS id',
             [username, passwordHash]),
 
-    /** Same last-admin guard as deleteUser, for demotion. */
+    /** Same last-admin guard as deleteUser, for demotion - and the same
+     *  lock on the admins it reads, for the same reason. */
     setUserRole: (username: string, role: string) =>
         laneQuery<{ username: string; role: string }>('interactive',
-            `UPDATE users u SET role = $2
+            `WITH admins AS (
+                SELECT id FROM users WHERE role = 'admin' AND disabled = false ORDER BY id FOR UPDATE
+            )
+            UPDATE users u SET role = $2
               WHERE u.username = $1
                 AND NOT (
                     u.role = 'admin' AND $2 <> 'admin'
-                    AND NOT EXISTS (
-                        SELECT 1 FROM users o
-                         WHERE o.role = 'admin' AND o.disabled = false AND o.id <> u.id
-                    )
+                    AND NOT EXISTS (SELECT 1 FROM admins a WHERE a.id <> u.id)
                 )
             RETURNING username, role`, [username, role]),
 
@@ -3152,11 +3814,35 @@ export const OPS = {
          WHERE device_id = $1::bigint AND kind <> 'if' AND source = 'snmp'
            AND code IS NOT NULL`, [deviceId]),
 
+    // A SENSOR'S BLANK-POLL COUNT STARTS AGAIN WHEN ITS TRACKING CHANGES
+    // (slice 76; found by the lab drill's own clean-up, 2026-11-15). The
+    // count is kept by polls, and an untracked sensor is not polled - so a
+    // sensor untracked while blank kept its count, and tracked again it was
+    // judged on that count by the first scan, before any poll had asked it:
+    // a false "not reading" for the fifteen seconds until one did, with a
+    // raise and a clear sent. Every statement that writes `tracked` sets
+    // the count to 0 with it (tools/test-noreading.ts holds them to that).
+    //
+    // AND SO DOES A PORT'S STORED ifLastChange (found in production,
+    // 2026-11-17). The poll judges tracked ports only, so the value a port
+    // held when it was untracked stays as old as that - while its STATE is
+    // kept on every poll, tracked or not. Tracked again, the first poll set
+    // the agent's value against the old one beside a state that had never
+    // stopped being current: "up at both polls, and it changed between
+    // them". A bounce on record, and a drop for the flapping rule to count,
+    // for a link that had come up a day earlier while nobody watched it.
+    // The two statements a port's tracking is written by clear the value
+    // and its time, so the next poll takes a FIRST reading - stored with
+    // the time it gives, nothing concluded (linkchange.ts) - as poll.ts
+    // always said it did. In both directions: a poll in flight when a port
+    // is untracked may still store one after it.
+    // tools/test-linkchange.ts holds the writers to this one.
     setEntitiesTrackedByCode: (
         deviceId: string, codes: string[], tracked: boolean[],
     ) => laneQuery<{ name: string; kind: string; tracked: boolean }>('collector', `
         UPDATE entities e
-           SET tracked = v.tracked
+           SET tracked = v.tracked, lv_blank_polls = 0, lc_ticks = NULL, lc_ts = NULL,
+               speed_was_bps = NULL, speed_drop_ts = NULL
           FROM (SELECT unnest($2::text[]) AS code, unnest($3::boolean[]) AS tracked) v
          WHERE e.device_id = $1::bigint AND e.code = v.code
            AND e.tracked IS DISTINCT FROM v.tracked
@@ -3166,7 +3852,8 @@ export const OPS = {
         deviceId: string, kinds: string[], indexes: string[], tracked: boolean[],
     ) => laneQuery<{ name: string; kind: string; tracked: boolean }>('collector', `
         UPDATE entities e
-           SET tracked = v.tracked
+           SET tracked = v.tracked, lv_blank_polls = 0, lc_ticks = NULL, lc_ts = NULL,
+               speed_was_bps = NULL, speed_drop_ts = NULL
           FROM (SELECT unnest($2::text[]) AS kind,
                        unnest($3::text[]) AS snmp_index,
                        unnest($4::boolean[]) AS tracked) v
@@ -3577,17 +4264,41 @@ export const OPS = {
      * that table's UNIQUE (scope, target); the route turns that into a 409
      * rather than dropping either policy.
      */
+    /*
+     * TWO MORE, FOUND THE SAME WAY (2026-11-28, an outside review): tables
+     * and keys that came after that list was written, each of which took the
+     * device's name and none of which this statement was taught.
+     *
+     *   - A log rule scoped to the device (event_rules.scope_value, slice
+     *     70) kept the old name, matched no device, and stopped raising -
+     *     the quietest of all of them, because a rule that hears nothing
+     *     looks exactly like a rule with nothing to hear.
+     *   - Four alert kinds key by the device's name as device-down does:
+     *     restart, change, ping loss and log rate (reboot:, devchange:,
+     *     pingloss:, lograte:). Only device: was rewritten, so an open one
+     *     of the four lost its condition on the next scan, cleared as
+     *     source-removed, and was raised again under the new name.
+     *
+     * A key is rewritten by its prefix, whatever it is: the five are listed
+     * once, here. A new kind keyed by a device's name belongs in that list,
+     * and tools/test-rename-cascade.ts holds an open alert of each.
+     */
     renameDevice: (from: string, to: string) =>
         laneQuery<{ renamed: number; alerts: number; overrides: number;
-                    windows: number; policies: number; boards: number }>('interactive', `
+                    windows: number; policies: number; boards: number; rules: number }>('interactive', `
         WITH d AS (
             UPDATE devices SET name = $2 WHERE name = $1 RETURNING id
         ), a AS (
             UPDATE alerts
                SET host = $2,
-                   alert_key = CASE WHEN alert_key = 'device:' || $1
-                                    THEN 'device:' || $2 ELSE alert_key END
+                   alert_key = CASE WHEN alert_key IN ('device:' || $1, 'reboot:' || $1, 'devchange:' || $1,
+                                                       'pingloss:' || $1, 'lograte:' || $1)
+                                    THEN split_part(alert_key, ':', 1) || ':' || $2 ELSE alert_key END
              WHERE host = $1 AND EXISTS (SELECT 1 FROM d)
+            RETURNING 1
+        ), er AS (
+            UPDATE event_rules SET scope_value = $2
+             WHERE scope_kind = 'device' AND scope_value = $1 AND EXISTS (SELECT 1 FROM d)
             RETURNING 1
         ), t AS (
             UPDATE threshold_overrides SET host = $2
@@ -3631,7 +4342,8 @@ export const OPS = {
                (SELECT count(*) FROM t)::int AS overrides,
                ((SELECT count(*) FROM w) + (SELECT count(*) FROM s))::int AS windows,
                (SELECT count(*) FROM p)::int AS policies,
-               (SELECT count(*) FROM b)::int AS boards`, [from, to]),
+               (SELECT count(*) FROM b)::int AS boards,
+               (SELECT count(*) FROM er)::int AS rules`, [from, to]),
 
     /**
      * Move a device to a new address, and optionally a new SNMP port.
@@ -3679,6 +4391,58 @@ export const OPS = {
                             ELSE rtrim($2, E' \\t\\r\\n') END
          WHERE name = $1
         RETURNING name`, [name, notes]),
+
+    /**
+     * Slice 78: THE MODEL AND SERIAL AN OPERATOR TYPED for a device, each
+     * stored as given or NULL for none - the route has already made each
+     * one line and bounded it. Returns what stood before beside what stands
+     * now, read under the row's lock, for the audit: typing writes no
+     * change row (the device did not change), so the audit is the record.
+     * Nothing of the agent's is touched.
+     */
+    setDeviceHardware: (name: string, model: string | null, serial: string | null) => laneQuery<{
+        name: string; model_was: string | null; serial_was: string | null;
+        model_typed: string | null; serial_typed: string | null;
+    }>('interactive', `
+        WITH was AS (SELECT id, model_typed, serial_typed FROM devices WHERE name = $1 FOR UPDATE),
+             upd AS (
+                UPDATE devices d
+                   SET model_typed = $2, serial_typed = $3
+                  FROM was
+                 WHERE d.id = was.id
+                RETURNING d.name, d.model_typed, d.serial_typed)
+        SELECT upd.name, was.model_typed AS model_was, was.serial_typed AS serial_was,
+               upd.model_typed, upd.serial_typed
+          FROM upd, was`, [name, model, serial]),
+
+    /**
+     * THE HARDWARE REPORT'S ROWS (slice 78): every device, enabled or not,
+     * polled or only pinged - a typed serial belongs to a modem as much as
+     * to a switch - with the agent's values and the typed ones side by
+     * side (src/reports/hardware.ts decides which is shown), and when the
+     * agent's identity last changed and in which field. One narrow row a
+     * device and one indexed look at its change record: the whole fleet is
+     * the Devices page's size.
+     */
+    hardwareReport: () => laneQuery<{
+        name: string; host: string; enabled: boolean; snmp_enabled: boolean;
+        location: string | null; application: string | null;
+        hw_model: string | null; model_typed: string | null; serial: string | null; serial_typed: string | null;
+        os_summary: string | null; fw_version: string | null; fw_upgrade: string | null;
+        cpu_model: string | null; sys_object_id: string | null;
+        identity_ts: Date | null; changed_ts: Date | null; changed_field: string | null;
+    }>('interactive', `
+        SELECT d.name, host(d.host) AS host, d.enabled, d.snmp_enabled, d.location, d.application,
+               d.hw_model, d.model_typed, d.serial, d.serial_typed,
+               d.os_summary, d.fw_version, d.fw_upgrade, d.cpu_model, d.sys_object_id,
+               d.identity_ts, c.ts AS changed_ts, c.field AS changed_field
+          FROM devices d
+          LEFT JOIN LATERAL (
+                SELECT x.ts, x.field FROM device_changes x
+                 WHERE x.device_id = d.id
+                 ORDER BY x.ts DESC, x.id DESC
+                 LIMIT 1) c ON true
+         ORDER BY d.name`),
 
     /**
      * Distinct values for one axis, with how many devices carry each.
@@ -4320,7 +5084,11 @@ export const OPS = {
                                ('stencil',  to_jsonb(coalesce(d.stencil_override, d.stencil))),
                                -- Slice 66: the device model when the agent
                                -- names one, the processor when it does not.
-                               ('hardware', to_jsonb(coalesce(d.hw_model, d.cpu_model))),
+                               -- Slice 78: a model an operator typed first,
+                               -- as on the Devices page. THE SERIAL IS NOT A
+                               -- FIELD HERE, typed or read: no board carries
+                               -- one (tools/test-board-exposure.ts).
+                               ('hardware', to_jsonb(coalesce(d.model_typed, d.hw_model, d.cpu_model))),
                                ('cpu',      CASE WHEN d.status = 'up' THEN to_jsonb(round(d.cpu_pct::numeric)) END),
                                ('mem',      CASE WHEN d.status = 'up' THEN to_jsonb(round(d.mem_pct::numeric)) END),
                                ('top',      CASE WHEN d.status = 'up' THEN to_jsonb(d.top_bps::float8) END),
@@ -4795,16 +5563,40 @@ export const OPS = {
      * different profile, and the operator should create one and re-point
      * devices, so the change is visible in the audit rather than silent.
      */
+    /*
+     * ONLY THE SECRETS THIS PROFILE HAS (2026-11-28). It wrote whichever of
+     * the three it was handed, so a community sent for an SNMPv3 profile was
+     * stored - unused, with neither passphrase changed - and the route said
+     * the secret had been re-entered. The rule is secretsFit's
+     * (credentials/profiles.ts): a community for v1 and v2c; for v3 the auth
+     * passphrase unless the level is noAuthNoPriv, and the privacy passphrase
+     * only at authPriv. One row back when the profile exists, with its
+     * version and level and whether it was written: the route words a
+     * refusal from those. None when there is no such profile.
+     */
     updateCredentialProfileSecrets: (
         name: string, community: string | null, v3AuthKey: string | null, v3PrivKey: string | null,
-    ) => laneQuery<{ id: string }>('interactive', `
-        UPDATE credential_profiles
-           SET community = COALESCE($2, community),
-               v3_auth_key = COALESCE($3, v3_auth_key),
-               v3_priv_key = COALESCE($4, v3_priv_key),
-               updated_ts = now()
-         WHERE name = $1
-     RETURNING id::text AS id`, [name, community, v3AuthKey, v3PrivKey]),
+    ) => laneQuery<{ id: string; version: string; v3_level: string | null; updated: number }>('interactive', `
+        WITH p AS (
+            SELECT id, version, v3_level FROM credential_profiles WHERE name = $1
+        ), u AS (
+            UPDATE credential_profiles c
+               SET community = COALESCE($2, c.community),
+                   v3_auth_key = COALESCE($3, c.v3_auth_key),
+                   v3_priv_key = COALESCE($4, c.v3_priv_key),
+                   updated_ts = now()
+              FROM p
+             WHERE c.id = p.id
+               AND ($2::text IS NOT NULL OR $3::text IS NOT NULL OR $4::text IS NOT NULL)
+               AND CASE WHEN p.version <> '3' THEN $3::text IS NULL AND $4::text IS NULL
+                        ELSE $2::text IS NULL
+                             AND (p.v3_level IS DISTINCT FROM 'noAuthNoPriv')
+                             AND (p.v3_level = 'authPriv' OR $4::text IS NULL)
+                   END
+            RETURNING c.id
+        )
+        SELECT p.id::text AS id, p.version, p.v3_level, (SELECT count(*) FROM u)::int AS updated FROM p`,
+    [name, community, v3AuthKey, v3PrivKey]),
 
     /**
      * Delete by name. NOT refused when devices still reference it - the
@@ -5135,6 +5927,15 @@ export const OPS = {
     // the drain knows a schedule from a window. These three are the CRUD.
 
     /**
+     * Which of these zone names PostgreSQL knows (src/reports/zones.ts). Its
+     * list is the operating system's zone files, not the runtime's, and the
+     * two differ on the tz database's older names. Asked once a name and
+     * remembered by the caller: the view reads the zone directory.
+     */
+    timeZonesKnown: (names: string[]) => laneQuery<{ name: string }>('interactive',
+        'SELECT name FROM pg_timezone_names WHERE name = ANY($1::text[])', [names]),
+
+    /**
      * Make a schedule - but only in a zone PostgreSQL knows. A zone it did
      * not would make maintenance_active() fail, and with it every owed
      * query: one bad row would stop all notification. So the insert is
@@ -5210,30 +6011,18 @@ export const OPS = {
      * and the next drain pass, and the settlement must still apply. The
      * alert row keeps both transitions; only the delivery is waived. A
      * repeating window counts by the occurrence open at the clear (slice 61,
-     * maintenance_active at cleared_ts).
+     * maintenance_active at cleared_ts). The predicate is the live gate's
+     * own, asked of that moment (alertInMaintenanceAt) - it was a second
+     * copy of the text until the alerts report became its third reader.
+     * held_by (slice 75) records that it was a window, for that report: the
+     * window itself may be cancelled - deleted - a minute later.
      */
     settleInWindowClears: () => laneQuery<{ n: string }>('jobs', `
         WITH settled AS (
-            UPDATE alerts SET notified_clear = true
+            UPDATE alerts SET notified_clear = true, held_by = 'maintenance'
              WHERE state = 'cleared' AND NOT notified_clear AND NOT notified_raise
                AND cleared_ts > now() - interval '1 day'
-               AND ((alerts.host IS NOT NULL AND EXISTS (
-                   SELECT 1 FROM maintenance_active(alerts.cleared_ts) w
-                    WHERE (w.scope = 'all'
-                           OR (w.scope = 'device' AND w.target = alerts.host)
-                           OR (w.scope IN ('location', 'application') AND EXISTS (
-                               SELECT 1 FROM devices d
-                                WHERE d.name = alerts.host
-                                  AND w.target = CASE w.scope WHEN 'location' THEN d.location
-                                                              ELSE d.application END)))))
-                 -- A group alert has no host; it is its group's (slice 55).
-                 OR (alerts.kind = 'group-down' AND EXISTS (
-                   SELECT 1 FROM maintenance_active(alerts.cleared_ts) w
-                    WHERE (w.scope = 'all' OR alerts.alert_key = 'group:' || w.scope || ':' || w.target)))
-                 -- ...and so has a room's change alert (slice 65).
-                 OR (alerts.kind = 'temp-room' AND EXISTS (
-                   SELECT 1 FROM maintenance_active(alerts.cleared_ts) w
-                    WHERE (w.scope = 'all' OR alerts.alert_key = 'temp-room:' || w.scope || ':' || w.target))))
+               AND ${alertInMaintenanceAt('alerts.cleared_ts')}
             RETURNING 1
         ) SELECT count(*)::text AS n FROM settled`),
 
@@ -5273,6 +6062,288 @@ export const OPS = {
         DELETE FROM notify_policy WHERE id = $1::bigint
         RETURNING scope, target, note`, [id]),
 
+    // --- who is told: routes and everyone's list (slice 73) -------------------
+    //
+    // SLICE-NOTIFY-ROUTING-PLAN.md. src/alerts/routes.ts decides who is told
+    // from what these read; nothing here judges.
+
+    /** Every route, by name. The sender reads them once a pass; the page
+     *  reads them to edit. */
+    notifyRoutes: (lane: 'jobs' | 'interactive') => laneQuery<{
+        id: string; name: string; scope: string; target: string; emails: string[];
+        ntfy_topic: string | null; mode: string; min_severity: string; enabled: boolean;
+        note: string | null; updated_by: string | null; updated_ts: Date;
+    }>(lane, `
+        SELECT id::text AS id, name, scope, target, emails, ntfy_topic, mode, min_severity,
+               enabled, note, updated_by, updated_ts
+          FROM notify_routes
+         ORDER BY name`),
+
+    /** Everyone's list as the page keeps it - no row until one is saved.
+     *  Read only where the environment sets none (alerts/notify.ts). */
+    notifyEveryone: (lane: 'jobs' | 'interactive') => laneQuery<{
+        emails: string[]; ntfy_topic: string | null; updated_by: string | null; updated_ts: Date;
+    }>(lane, `
+        SELECT emails, ntfy_topic, updated_by, updated_ts FROM notify_everyone`),
+
+    /** One row, replaced whole. */
+    setNotifyEveryone: (emails: string[], ntfyTopic: string | null, by: string) => laneQuery<{ one: boolean }>(
+        'interactive', `
+        INSERT INTO notify_everyone (one, emails, ntfy_topic, updated_by, updated_ts)
+        VALUES (true, $1::text[], $2, $3, now())
+        ON CONFLICT (one) DO UPDATE
+           SET emails = EXCLUDED.emails, ntfy_topic = EXCLUDED.ntfy_topic,
+               updated_by = EXCLUDED.updated_by, updated_ts = now()
+        RETURNING one`, [emails, ntfyTopic, by]),
+
+    // --- the daily summary email (slice 79) ------------------------------------
+    //
+    // PATH-TO-BETA2 item 8. src/alerts/daily-summary.ts decides when one is due,
+    // what it covers and what it says; these read and keep. All on the
+    // interactive lane: the main thread makes the summary (main.ts says
+    // why), and every read is bounded.
+
+    /** The setting and its record - no row until the setting is first
+     *  saved, which reads as off with nobody on its list. */
+    dailySummary: () => laneQuery<{
+        enabled: boolean; at_minute: number; tz: string; emails: string[];
+        updated_by: string | null; updated_ts: Date;
+        sent_ts: Date | null; sent_day: string | null;
+        try_ts: Date | null; try_ok: boolean | null; try_detail: string | null; tries: number;
+    }>('interactive', `
+        SELECT enabled, at_minute::int AS at_minute, tz, emails, updated_by, updated_ts,
+               sent_ts, to_char(sent_day, 'YYYY-MM-DD') AS sent_day,
+               try_ts, try_ok, try_detail, tries
+          FROM daily_summary`),
+
+    /** The setting, replaced whole; the record is kept. A setting put right
+     *  is tried at the next look, not after the wait its failures earned. */
+    setDailySummary: (enabled: boolean, atMinute: number, tz: string, emails: string[], by: string) =>
+        laneQuery<{ one: boolean }>('interactive', `
+        INSERT INTO daily_summary (one, enabled, at_minute, tz, emails, updated_by, updated_ts)
+        VALUES (true, $1, $2, $3, $4::text[], $5, now())
+        ON CONFLICT (one) DO UPDATE
+           SET enabled = EXCLUDED.enabled, at_minute = EXCLUDED.at_minute, tz = EXCLUDED.tz,
+               emails = EXCLUDED.emails, updated_by = EXCLUDED.updated_by, updated_ts = now(),
+               tries = 0
+        RETURNING one`, [enabled, atMinute, tz, emails, by]),
+
+    /**
+     * CLAIM A SEND: move the last try from the value that was read to now.
+     * No row back means somebody else moved it first - another process, in
+     * an upgrade's overlap - and this one sends nothing. The try is kept to
+     * the millisecond, which is all a Date read back from it can hold: at
+     * the database's own precision the value read would never match again.
+     * And it always MOVES, by a millisecond at least, so the value that was
+     * read is never the value a claim leaves behind.
+     */
+    claimDailySummary: (seenTry: Date | null) => laneQuery<{ try_ts: Date }>('interactive', `
+        UPDATE daily_summary
+           SET try_ts = greatest(date_trunc('milliseconds', now()),
+                                 coalesce(try_ts, '-infinity') + interval '1 millisecond'),
+               try_ok = NULL
+         WHERE one AND try_ts IS NOT DISTINCT FROM $1::timestamptz
+        RETURNING try_ts`, [seenTry]),
+
+    /** How the claimed try went. Delivered, it is the record the next one
+     *  covers from: when it was made, and the local day it was for. */
+    recordDailySummary: (ok: boolean, detail: string, madeAt: Date, day: string) =>
+        laneQuery<{ one: boolean }>('interactive', `
+        UPDATE daily_summary
+           SET try_ok = $1, try_detail = $2,
+               tries = CASE WHEN $1 THEN 0 ELSE tries + 1 END,
+               sent_ts = CASE WHEN $1 THEN $3::timestamptz ELSE sent_ts END,
+               sent_day = CASE WHEN $1 THEN $4::date ELSE sent_day END
+         WHERE one
+        RETURNING one`, [ok, detail.slice(0, 500), madeAt, day]),
+
+    /** Every alert raised from `from` up to `to`: the alerts report's
+     *  incidents (alertIncidentSql), by moment rather than by local day. */
+    summaryIncidents: (from: Date, to: Date, tz: string, limit: number, logDays: number) => laneQuery<{
+        id: string; alert_key: string; kind: string; host: string | null; label: string; severity: string;
+        day: string; minute: number; open_s: number | null;
+        told: boolean; held: boolean; messages: number; failed: number;
+    }>('interactive', `
+        ${alertIncidentSql('$3', '$5')}
+         WHERE alerts.raised_ts >= $1 AND alerts.raised_ts < $2
+         ORDER BY alerts.raised_ts DESC, alerts.id DESC
+         LIMIT $4`, [from, to, tz, limit, logDays]),
+
+    /** The alerts open now - raised and not cleared - critical first, then
+     *  the oldest; every row carries the count of them all. */
+    summaryOpen: (limit: number) => laneQuery<{
+        severity: string; label: string; raised_ts: Date | null; acked: boolean; total: number; crits: number;
+    }>('interactive', `
+        SELECT severity, label, raised_ts, acked_ts IS NOT NULL AS acked,
+               (count(*) OVER ())::int AS total,
+               (count(*) FILTER (WHERE severity = 'crit') OVER ())::int AS crits
+          FROM alerts
+         WHERE state IN ('active', 'clearing')
+         ORDER BY CASE severity WHEN 'crit' THEN 0 ELSE 1 END, raised_ts ASC NULLS LAST, id
+         LIMIT $1`, [limit]),
+
+    /**
+     * The watched devices and the ones not answering, by the status every
+     * page shows (deviceStatusSql). Transient devices are counted apart and
+     * not listed: one that is off is what transient means. `since` is when
+     * its ping stopped, or else when it last answered a poll. One row at
+     * least, so the counts arrive when nothing is down.
+     */
+    summaryDevices: (limit: number) => laneQuery<{
+        name: string | null; since: Date | null; muted: boolean;
+        devices: number; down: number; transient_down: number;
+    }>('interactive', `
+        WITH s AS (
+            SELECT d.name, d.alerts_muted, d.transient IS TRUE AS transient,
+                   CASE WHEN d.reach_state = 'down' THEN d.reach_since_ts ELSE d.last_seen_ts END AS since,
+                   ${deviceStatusSql('d')} AS st
+              FROM devices d
+             WHERE d.enabled = true
+        ), t AS (
+            SELECT count(*)::int AS devices,
+                   (count(*) FILTER (WHERE st = 'down' AND NOT transient))::int AS down,
+                   (count(*) FILTER (WHERE st = 'down' AND transient))::int AS transient_down
+              FROM s
+        )
+        SELECT x.name, x.since, coalesce(x.alerts_muted, false) AS muted, t.devices, t.down, t.transient_down
+          FROM t
+          LEFT JOIN LATERAL (
+              SELECT s.name, s.since, s.alerts_muted FROM s
+               WHERE s.st = 'down' AND NOT s.transient
+               ORDER BY s.since DESC NULLS LAST, s.name
+               LIMIT $1
+          ) x ON true`, [limit]),
+
+    /** Alerts raised before `from` that cleared inside the period, and the
+     *  notifications of the period by channel. */
+    summaryActivity: (from: Date, to: Date) => laneQuery<{
+        cleared_before: number; channel: string | null; sent: number; failed: number;
+    }>('interactive', `
+        WITH c AS (
+            SELECT count(*)::int AS cleared_before FROM alerts
+             WHERE cleared_ts >= $1 AND cleared_ts < $2 AND raised_ts < $1
+        ), n AS (
+            SELECT channel, (count(*) FILTER (WHERE ok))::int AS sent, (count(*) FILTER (WHERE NOT ok))::int AS failed
+              FROM notifications
+             WHERE ts >= $1 AND ts < $2
+             GROUP BY channel
+             ORDER BY channel
+             LIMIT 50
+        )
+        SELECT c.cleared_before, n.channel, coalesce(n.sent, 0) AS sent, coalesce(n.failed, 0) AS failed
+          FROM c LEFT JOIN n ON true
+         ORDER BY n.channel`, [from, to]),
+
+    /** The period's restarts, the unplanned first and then the newest;
+     *  every row carries the count of them all. */
+    summaryRestarts: (from: Date, to: Date, limit: number) => laneQuery<{
+        name: string; ts: Date; planned: boolean; total: number;
+    }>('interactive', `
+        SELECT d.name, r.ts, r.planned, (count(*) OVER ())::int AS total
+          FROM reboot_events r
+          JOIN devices d ON d.id = r.device_id
+         WHERE r.ts >= $1 AND r.ts < $2
+         ORDER BY r.planned, r.ts DESC, r.id DESC
+         LIMIT $3`, [from, to, limit]),
+
+    /** The period's changes, a row a device: which of its own fields moved
+     *  (device_changes) and how many changes its ports had (port_changes);
+     *  every row carries the count of devices. */
+    summaryChanges: (from: Date, to: Date, limit: number) => laneQuery<{
+        name: string; fields: string[]; ports: number; total: number;
+    }>('interactive', `
+        WITH c AS (
+            SELECT device_id, field, false AS port FROM device_changes WHERE ts >= $1 AND ts < $2
+            UNION ALL
+            SELECT device_id, field, true AS port FROM port_changes WHERE ts >= $1 AND ts < $2
+        )
+        SELECT d.name,
+               coalesce(array_agg(DISTINCT c.field) FILTER (WHERE NOT c.port), '{}') AS fields,
+               (count(*) FILTER (WHERE c.port))::int AS ports,
+               (count(*) OVER ())::int AS total
+          FROM c
+          JOIN devices d ON d.id = c.device_id
+         GROUP BY d.name
+         ORDER BY d.name
+         LIMIT $3`, [from, to, limit]),
+
+    /** Every https check's certificate, days left at its last run, the
+     *  fewest first - a check the scan would judge: tracked, on an enabled
+     *  device, and run lately (probeFresh). */
+    summaryCerts: (limit: number) => laneQuery<{ name: string; days: number }>('interactive', `
+        SELECT e.name, e.lv_v2::float8 AS days
+          FROM entities e
+          JOIN devices d ON d.id = e.device_id
+         WHERE e.source = 'probe' AND e.tracked = true AND e.code IS NOT NULL AND d.enabled = true
+           AND coalesce(e.extra->>'url', '') LIKE 'https:%'
+           AND e.lv_v2 IS NOT NULL AND ${probeFresh('e')}
+         ORDER BY e.lv_v2, e.name
+         LIMIT $1`, [limit]),
+
+    /**
+     * Add a route, or change the one `id` names. A name another route holds
+     * is refused by the table's UNIQUE and comes back as no row - the route
+     * says "that name is taken" rather than overwriting somebody's list.
+     */
+    saveNotifyRoute: (
+        id: string | null, name: string, scope: string, target: string, emails: string[],
+        ntfyTopic: string | null, mode: string, minSeverity: string, note: string | null, by: string,
+    ) => laneQuery<{ id: string }>('interactive', id === null ? `
+        INSERT INTO notify_routes (name, scope, target, emails, ntfy_topic, mode, min_severity, note, updated_by)
+        VALUES ($2, $3, $4, $5::text[], $6, $7, $8, $9, $10)
+        ON CONFLICT (name) DO NOTHING
+        RETURNING id::text AS id, $1::text AS was` : `
+        UPDATE notify_routes
+           SET name = $2, scope = $3, target = $4, emails = $5::text[], ntfy_topic = $6,
+               mode = $7, min_severity = $8, note = $9, updated_by = $10, updated_ts = now()
+         WHERE id = $1::bigint
+           AND NOT EXISTS (SELECT 1 FROM notify_routes o WHERE o.name = $2 AND o.id <> $1::bigint)
+        RETURNING id::text AS id`,
+        [id, name, scope, target, emails, ntfyTopic, mode, minSeverity, note, by]),
+
+    setNotifyRouteEnabled: (id: string, enabled: boolean, by: string) => laneQuery<{ name: string }>(
+        'interactive', `
+        UPDATE notify_routes SET enabled = $2, updated_by = $3, updated_ts = now()
+         WHERE id = $1::bigint RETURNING name`, [id, enabled, by]),
+
+    deleteNotifyRoute: (id: string) => laneQuery<{
+        name: string; scope: string; target: string; emails: string[]; ntfy_topic: string | null;
+    }>('interactive', `
+        DELETE FROM notify_routes WHERE id = $1::bigint
+        RETURNING name, scope, target, emails, ntfy_topic`, [id]),
+
+    /** How many things a route's group names now: devices at a location or
+     *  in an application, tracked outside checks for outside services. A
+     *  group naming none is a typo to refuse, as a log rule's scope is. */
+    notifyScopeMembers: (scope: string, target: string) => laneQuery<{ n: number }>('interactive', `
+        SELECT CASE WHEN $1 = 'outside'
+                    THEN (SELECT count(*) FROM entities WHERE source = 'probe' AND tracked = true AND outside = true)
+                    ELSE (SELECT count(*) FROM devices
+                           WHERE ($1 = 'location' AND location = $2)
+                              OR ($1 = 'application' AND application = $2)) END::int AS n`, [scope, target]),
+
+    /** The same count for every route at once, for the page: one statement
+     *  however many routes there are. */
+    notifyRouteMembers: () => laneQuery<{ id: string; n: number }>('interactive', `
+        SELECT r.id::text AS id,
+               CASE WHEN r.scope = 'outside'
+                    THEN (SELECT count(*) FROM entities WHERE source = 'probe' AND tracked = true AND outside = true)
+                    ELSE (SELECT count(*) FROM devices d
+                           WHERE (r.scope = 'location' AND d.location = r.target)
+                              OR (r.scope = 'application' AND d.application = r.target)) END::int AS n
+          FROM notify_routes r`),
+
+    /**
+     * Which groups an alert is in, as the route match asks it: one call of
+     * alert_groups() (sql/slice73.sql, which says what each kind of alert
+     * belongs to and holds the answer against the policy and window gates).
+     * Read when an event is sent, not when the alert raised (ruling 11).
+     */
+    alertGroups: (lane: 'jobs' | 'interactive', host: string | null, kind: string, alertKey: string) =>
+        laneQuery<{ scope: string; target: string }>(lane, `
+        SELECT DISTINCT scope, target FROM alert_groups($1, $2, $3) ORDER BY scope, target`,
+        [host, kind, alertKey]),
+
     /**
      * Settle clears nobody will ever hear about, the POLICY twin of the
      * window settle above: raised under a policy (raise never delivered),
@@ -5284,7 +6355,7 @@ export const OPS = {
      */
     settleUnderPolicyClears: () => laneQuery<{ n: string }>('jobs', `
         WITH settled AS (
-            UPDATE alerts SET notified_clear = true
+            UPDATE alerts SET notified_clear = true, held_by = 'policy'
              WHERE state = 'cleared' AND NOT notified_clear AND NOT notified_raise
                AND cleared_ts > now() - interval '1 day'
                AND ${ALERT_UNDER_POLICY}
@@ -5307,7 +6378,7 @@ export const OPS = {
      */
     settleGroupCoveredClears: () => laneQuery<{ n: string }>('jobs', `
         WITH settled AS (
-            UPDATE alerts SET notified_clear = true
+            UPDATE alerts SET notified_clear = true, held_by = 'group'
              WHERE state = 'cleared' AND NOT notified_clear AND NOT notified_raise
                AND cleared_ts > now() - interval '1 day'
                AND ${ALERT_GROUP_OVERLAP}
@@ -5739,6 +6810,15 @@ export const OPS = {
      *                and whether a window covered it (slice 62).
      *   change       its OS, hardware or boot firmware moving from one value
      *                to another, old and new (slice 66).
+     *   link         a tracked port's link changes (slices 71 and 72): a
+     *                bounce between two polls, a change, an admin's - at
+     *                the agent's own time for it when it gave one, at the
+     *                poll that noticed when it did not (data.dated says
+     *                which). text is the port's name; data.code is its
+     *                entity's, so the port's chart can draw its own.
+     *   port-change  a tracked port's speed, description or name moving
+     *                from one value to another, old and new (slice 77). A
+     *                speed is bits a second, as text.
      *   maintenance  one-shot windows and each OCCURRENCE of a repeating one
      *                that covered the device in the window, by the rule
      *                maintenance_active() uses (sql/slice61.sql): the local
@@ -5795,6 +6875,21 @@ export const OPS = {
                 SELECT c.ts, 'change', NULL, c.field, NULL, NULL,
                        jsonb_build_object('field', c.field, 'old', c.old_value, 'new', c.new_value, 'planned', c.planned)
                   FROM d, w, device_changes c
+                 WHERE c.device_id = d.id AND c.ts >= w.lo
+                UNION ALL
+                SELECT coalesce(l.change_ts, l.ts), 'link', NULL, e.name, NULL, NULL,
+                       jsonb_build_object('what', l.kind, 'from', l.from_oper, 'to', l.to_oper,
+                                          'dated', l.change_ts IS NOT NULL, 'seen', l.ts,
+                                          'alias', e.alias, 'code', e.code)
+                  FROM d, w, link_events l JOIN entities e ON e.id = l.entity_id
+                 WHERE l.device_id = d.id AND l.ts >= w.lo
+                UNION ALL
+                -- A tracked port's speed, description or name, old and new
+                -- (sql/slice77.sql): text is the port's name as it is NOW.
+                SELECT c.ts, 'port-change', NULL, e.name, NULL, NULL,
+                       jsonb_build_object('field', c.field, 'old', c.old_value, 'new', c.new_value,
+                                          'planned', c.planned, 'alias', e.alias, 'code', e.code)
+                  FROM d, w, port_changes c JOIN entities e ON e.id = c.entity_id
                  WHERE c.device_id = d.id AND c.ts >= w.lo
                 UNION ALL
                 SELECT mw.starts_ts, 'maintenance', NULL, mw.note, mw.id::text, mw.ends_ts,
@@ -5913,6 +7008,16 @@ export const OPS = {
         lv_stale_since: Date | null; source: string; lv_peer: string | null; outside: boolean | null;
         base_hours: number | null; base_med: number | null; base_q1: number | null; base_q3: number | null;
         stencil: string | null;
+        /** Slice 72, on tracked interfaces: the stored ifLastChange and the
+         *  time it gives, how many bounces the last day recorded, and when
+         *  the newest change without and with the agent's time was noticed.
+         *  The route turns these into `lastChange` and drops them. */
+        lc_ticks: number | null; lc_ts: Date | null; bounces_24h: number | null;
+        undated_ts: Date | null; dated_seen_ts: Date | null;
+        /** Slice 76, on sensors: answered polls in a row with no reading,
+         *  and the device's poll interval. The route turns these into
+         *  `noReading` and drops them. */
+        lv_blank_polls: number; poll_interval_s: number;
     }>('interactive', `
         -- kind and extra travel to the client since the sensors slice: the
         -- drill-down SPLITS on kind - sensors render as cards above the
@@ -5933,16 +7038,29 @@ export const OPS = {
                e.lv_ts, e.lv_status, e.lv_rtt_ms,
                e.lv_v0, e.lv_v1, e.lv_v2, e.lv_v3, e.lv_v4, e.lv_v5,
                e.lv_stale_since,
+               -- Slice 76: how long a sensor has gone without a reading.
+               e.lv_blank_polls, d.poll_interval_s,
                -- Slice 58: a service check renders as its own card, and
                -- says which address its last run reached.
                e.source, e.lv_peer, e.outside,
                -- Slice 65: a temperature's week, and the stencil its class
                -- is read beside.
                tb.hours AS base_hours, tb.med AS base_med, tb.q1 AS base_q1, tb.q3 AS base_q3,
-               coalesce(d.stencil_override, d.stencil) AS stencil
+               coalesce(d.stencil_override, d.stencil) AS stencil,
+               -- Slice 72: when the port last changed, and its record. One
+               -- probe of the port's own index a tracked interface; still
+               -- the one statement.
+               e.lc_ticks::float8 AS lc_ticks, e.lc_ts,
+               le.bounces_24h, le.undated_ts, le.dated_seen_ts
           FROM entities e
           JOIN devices d ON d.id = e.device_id
           LEFT JOIN temp_baselines tb ON tb.entity_id = e.id
+          LEFT JOIN LATERAL (
+                SELECT (count(*) FILTER (WHERE l.kind = 'bounce' AND l.ts > now() - interval '24 hours'))::int AS bounces_24h,
+                       max(l.ts) FILTER (WHERE l.change_ts IS NULL) AS undated_ts,
+                       max(l.ts) FILTER (WHERE l.change_ts IS NOT NULL) AS dated_seen_ts
+                  FROM link_events l
+                 WHERE l.entity_id = e.id) le ON e.kind = 'if' AND e.tracked
          WHERE d.name = $1
          -- SENSORS FIRST, THEN INTERFACES BY NUMBER (2026-09-30). snmp_index
          -- is text, so the old ORDER BY listed 1, 10, 100, 101 ... 11, 110 ...
@@ -6050,6 +7168,173 @@ export const OPS = {
           JOIN entities e ON e.id = h.entity_id
          WHERE e.code = $1 AND h.hour_ts >= $2 AND h.hour_ts < $3
          ORDER BY 1`, [code, from, to]),
+
+    // --- the threshold advisor (src/alerts/advisor.ts, src/alerts/advice.ts) ----
+    //
+    // What a level would have done over the raw history kept: three reads,
+    // one thing at a time, asked for by a person with a threshold form open.
+
+    /** The sensor or interface a level is being asked about, by its code:
+     *  what the replay needs to know of it and its device. */
+    advisorTarget: (code: string) => laneQuery<{
+        id: number; device_id: string; device_name: string; kind: string; source: string;
+        poll_interval_s: number; transient: boolean; speed_bps: number | null; unit: string;
+        /** A check's own interval and whether it is an https one (its
+         *  certificate rule exists); 60 and false for anything else. */
+        interval_s: number; tls: boolean;
+        /** The device is failing its SNMP poll NOW: when its first failed
+         *  poll was due - an interval after it last answered (the poll's
+         *  write marks it down at once and keeps last_seen_ts), or after it
+         *  was added if it never has. Null while it answers, and for a
+         *  device SNMP is off for: ping's record speaks for that one. */
+        snmp_down_since: number | null;
+    }>('interactive', `
+        SELECT e.id, e.device_id::text AS device_id, d.name AS device_name, e.kind, e.source,
+               d.poll_interval_s, d.transient,
+               ${trustedSpeedSql('e')} AS speed_bps,
+               ${sensorUnitSql('e')} AS unit,
+               ${probeIntervalSql('e')} AS interval_s,
+               coalesce(e.extra->>'url', '') LIKE 'https:%' AS tls,
+               CASE WHEN d.snmp_enabled AND d.status = 'down'
+                    THEN extract(epoch FROM coalesce(d.last_seen_ts, d.added_ts))::float8 + d.poll_interval_s END AS snmp_down_since
+          FROM entities e JOIN devices d ON d.id = e.device_id
+         WHERE e.code = $1
+         LIMIT 1`, [code]),
+
+    /**
+     * ONE THING'S STORED SAMPLES since `from`, newest first and no more than
+     * `cap` of them (the caller turns them round; a cap keeps the newest).
+     * For a sensor, `a` is the reading the scan judges - its own expression,
+     * sensorValueSql - and `b` nothing; for an interface rule, `columns`
+     * names the two sample columns the rule reads and they come back as
+     * they are stored.
+     *
+     * HEAVY LANE, and the reason is DIGEST section 4: samples are stored in
+     * the order they arrive, every entity together, so one entity's history
+     * is about one page read a row - 42,733 pages for 42,556 rows on the
+     * author's network, 0.3 s. That is the read the charts hand to the
+     * rollup past a day; the rollup keeps an hour's mean, and a level is
+     * judged poll by poll, so this is the one question that has to ask the
+     * raw table. It is asked when a person opens a threshold form, never by
+     * a page refreshing itself, and the caller keeps the answer while they
+     * type.
+     */
+    advisorSeries: (
+        entityId: number, columns: readonly [string, string] | null, from: Date, cap: number,
+        /** Two more columns of the same rows - the traffic a discards rule is
+         *  judged against - returned as `c` and `d`; null reads none. */
+        traffic: readonly [string, string] | null = null,
+    ) => {
+        if (![...(columns ?? []), ...(traffic ?? [])].every((c) => /^v[0-5]$/.test(c))) {
+            throw new Error(`advisorSeries: not sample columns: ${[...(columns ?? []), ...(traffic ?? [])].join(', ')}`);
+        }
+        const a = columns === null ? sensorValueSql('e.kind', 's.v0', 's.v1') : `s.${columns[0]}`;
+        const b = columns === null ? 'NULL::float8' : `s.${columns[1]}`;
+        const c = traffic === null ? 'NULL::float8' : `s.${traffic[0]}`;
+        const d = traffic === null ? 'NULL::float8' : `s.${traffic[1]}`;
+        return laneQuery<{ t: number; a: number | null; b: number | null; c: number | null; d: number | null }>('heavy', `
+            SELECT extract(epoch FROM s.ts)::float8 AS t, ${a} AS a, ${b} AS b, ${c} AS c, ${d} AS d
+              FROM samples s
+              JOIN entities e ON e.id = s.entity_id
+             WHERE s.entity_id = $1 AND s.ts >= $2
+             ORDER BY s.ts DESC
+             LIMIT $3`, [entityId, from, Math.max(1, Math.floor(cap))]);
+    },
+
+    /**
+     * WHEN PING HAD THE DEVICE DOWN, as its transitions since `from` in time
+     * order, led by the state it was in at `from` (the last transition
+     * before, stamped `from`; none if it had never changed). The scan
+     * freezes a device's rules while ping says down (deviceStatusSql), and
+     * the transitions are kept for good, so this part of the past is exact.
+     * Newest kept if a target flapped more often than `cap` allows; the
+     * part before then reads as not down.
+     */
+    advisorPingEvents: (deviceId: string, from: Date, cap: number) => laneQuery<{ t: number; to_state: string }>('interactive', `
+        SELECT x.t, x.to_state FROM (
+            (SELECT extract(epoch FROM $2::timestamptz)::float8 AS t, p.to_state
+               FROM reachability_events p
+              WHERE p.device_id = $1::bigint AND p.ts < $2
+              ORDER BY p.ts DESC LIMIT 1)
+            UNION ALL
+            (SELECT extract(epoch FROM r.ts)::float8 AS t, r.to_state
+               FROM reachability_events r
+              WHERE r.device_id = $1::bigint AND r.ts >= $2
+              ORDER BY r.ts DESC
+              LIMIT $3)) x
+         ORDER BY x.t`, [deviceId, from, Math.max(1, Math.floor(cap))]),
+
+    // The advisor's three other records (alerts/advisor-records.ts,
+    // 2026-11-22): a port's link drops, a device's log lines, a check's runs.
+
+    /**
+     * ONE PORT'S LINK DROPS since `from`, oldest first, by when the poll
+     * noticed - the rows the flapping rule counts (linkDropSql, the scan's
+     * own). A port is held to a hundred rows a day where they are written,
+     * so this is short however far back it reaches; it rides the port's
+     * index.
+     */
+    advisorLinkDrops: (entityId: number, from: Date) => laneQuery<{ t: number }>('interactive', `
+        SELECT extract(epoch FROM l.ts)::float8 AS t
+          FROM link_events l
+         WHERE l.entity_id = $1 AND l.ts >= $2 AND ${linkDropSql('l')}
+         ORDER BY l.ts`, [entityId, from]),
+
+    /**
+     * WHEN THE LINK RECORD BEGINS: its oldest row of any port, or null while
+     * it holds none. A port with no drop in it has not been watched for
+     * longer than the record has existed, and nothing else says when that
+     * was - so a history is not read back past this, and an empty record is
+     * said to be empty rather than quiet.
+     */
+    advisorLinkSince: () => laneQuery<{ t: number | null }>('interactive', `
+        SELECT extract(epoch FROM min(l.ts))::float8 AS t FROM link_events l`),
+
+    /**
+     * The device a log-rate level is asked about, by name: the address its
+     * lines are counted under, and how many other enabled devices are at it -
+     * the count is the address's, so they share it (alerts/lograte.ts).
+     */
+    advisorDevice: (name: string) => laneQuery<{ id: string; host: string; others: number }>('interactive', `
+        SELECT d.id::text AS id, host(d.host) AS host,
+               (SELECT count(*) FROM devices o WHERE o.enabled AND o.host = d.host AND o.id <> d.id)::int AS others
+          FROM devices d
+         WHERE d.name = $1
+         LIMIT 1`, [name]),
+
+    /**
+     * THE LINES ONE ADDRESS SENT, minute by minute since `from`, oldest
+     * first: RECEIVED, what the log-rate rule judges (sql/slice74.sql), a
+     * row only for a minute it said anything in. One sender over a span
+     * rides the primary key. With it, when the counts begin
+     * (log_count_state.since) as `since` on every row - and on one row of
+     * nothing when the address sent nothing, so a quiet device and a count
+     * not yet kept are told apart.
+     */
+    advisorLogCounts: (host: string, from: Date) => laneQuery<{ m: number | null; n: number | null; since: number | null }>(
+        'interactive', `
+        WITH st AS (SELECT extract(epoch FROM min(s.since))::float8 AS since FROM log_count_state s),
+             c AS (SELECT extract(epoch FROM c.minute)::float8 AS m, c.received::float8 AS n
+                     FROM log_counts c
+                    WHERE c.source_ip = $1::inet AND c.minute >= $2)
+        SELECT c.m, c.n, st.since FROM st LEFT JOIN c ON true
+         ORDER BY c.m`, [host, from]),
+
+    /**
+     * ONE CHECK'S STORED RUNS since `from`, newest first and no more than
+     * `cap` of them: its six values as stored (src/checks/model.ts lays them
+     * out by the check's kind - a response time and an outcome, a call's
+     * loss and jitter each way). HEAVY LANE, for advisorSeries' reason: one
+     * entity's raw history is about one page a row.
+     */
+    advisorCheckRuns: (entityId: number, from: Date, cap: number) => laneQuery<{
+        t: number; v0: number | null; v1: number | null; v2: number | null; v3: number | null; v4: number | null; v5: number | null;
+    }>('heavy', `
+        SELECT extract(epoch FROM s.ts)::float8 AS t, s.v0, s.v1, s.v2, s.v3, s.v4, s.v5
+          FROM samples s
+         WHERE s.entity_id = $1 AND s.ts >= $2
+         ORDER BY s.ts DESC
+         LIMIT $3`, [entityId, from, Math.max(1, Math.floor(cap))]),
 
     // --- reporting: the Dashboard's top lists and the interface report --------
     //
@@ -6320,6 +7605,9 @@ export const OPS = {
         uptime_s: number | null; cpu_cores: number | null; ram_kb: number | null;
         /** Slice 66: the OS in words, the device model, a MikroTik's RouterBOOT. */
         os_summary: string | null; hw_model: string | null; fw_version: string | null; fw_upgrade: string | null;
+        /** Slice 78: the agent's serial, and the model and serial an
+         *  operator typed - a typed value wins on every page. */
+        serial: string | null; model_typed: string | null; serial_typed: string | null;
     }>('interactive', `
         -- GROUPED AGGREGATES JOINED ONCE, never correlated subqueries per row.
         --
@@ -6405,6 +7693,7 @@ export const OPS = {
                CASE WHEN d.status = 'up' THEN d.runtime_s END::float8 AS runtime_s,
                d.sys_descr, d.cpu_model,
                d.os_summary, d.hw_model, d.fw_version, d.fw_upgrade,
+               d.serial, d.model_typed, d.serial_typed,
                -- Slice 21: uptime is a reading (blank when not up, like the
                -- summary); cores and RAM are inventory facts and stay.
                CASE WHEN d.status = 'up' THEN d.uptime_s END::float8 AS uptime_s,
@@ -6495,7 +7784,8 @@ export const OPS = {
                extract(epoch FROM now() - change_seen_ts)::int AS change_age_s,
                change_planned,
                CASE WHEN change_seen_ts > now() - interval '1 day' THEN (
-                   SELECT string_agg(CASE c.field WHEN 'os' THEN 'OS' WHEN 'firmware' THEN 'boot firmware' ELSE c.field END
+                   SELECT string_agg(CASE c.field WHEN 'os' THEN 'OS' WHEN 'firmware' THEN 'boot firmware'
+                                                  WHEN 'serial' THEN 'serial number' ELSE c.field END
                                      || ' ' || c.old_value || ' -> ' || c.new_value, '; ' ORDER BY c.id)
                      FROM device_changes c
                     WHERE c.device_id = devices.id AND c.ts >= devices.change_seen_ts - interval '1 second')
@@ -6551,6 +7841,9 @@ export const OPS = {
     alertScanInterfaces: () => laneQuery<{
         code: string | null; name: string | null; alias: string | null;
         speed_bps: number | null; admin_status: number | null;
+        /** For the speed alert (sql/slice77.sql): the speed as ADVERTISED,
+         *  whether one is set by hand, and the speed it fell from. */
+        adv_speed_bps: number | null; speed_overridden: boolean; speed_was_bps: number | null;
         lv_status: number | null;
         lv_v0: number | null; lv_v1: number | null; lv_v2: number | null;
         lv_v3: number | null; lv_v4: number | null; lv_v5: number | null;
@@ -6566,9 +7859,10 @@ export const OPS = {
         -- utilization rule". Suspended, not computed against fiction; the
         -- TrueNAS vtnet at 218% is the case. See src/collector/speedtrust.ts.
         SELECT e.code, e.name, e.alias,
-               CASE WHEN e.speed_override_bps > 0 THEN e.speed_override_bps
-                    WHEN e.speed_untrusted THEN NULL
-                    ELSE e.speed_bps END::float8 AS speed_bps,
+               ${trustedSpeedSql('e')} AS speed_bps,
+               e.speed_bps::float8 AS adv_speed_bps,
+               coalesce(e.speed_override_bps > 0, false) AS speed_overridden,
+               e.speed_was_bps::float8 AS speed_was_bps,
                e.admin_status, e.lv_status,
                e.lv_v0, e.lv_v1, e.lv_v2, e.lv_v3, e.lv_v4, e.lv_v5,
                (e.lv_ts IS NOT NULL
@@ -6580,6 +7874,58 @@ export const OPS = {
           JOIN devices d ON d.id = e.device_id
          WHERE e.kind = 'if' AND e.tracked = true
            AND d.enabled = true AND d.last_poll_ts IS NOT NULL`),
+
+    /**
+     * How many times each tracked port's link DROPPED in the last `minutes`,
+     * for the link-flapping rule (src/alerts/linkflap.ts). A drop is a row
+     * of the link record (sql/slice71.sql) that is a BOUNCE - the same state
+     * at the polls either side, changed between them - or a CHANGE that left
+     * "up" (ifOperStatus 1), which a poll saw. Not a change an admin made,
+     * not a link coming back, and not a change whose states are unknown.
+     * Counted by when the poll noticed, which every row has.
+     *
+     * Only ports WITH a drop come back: the scan reads the rest as zero.
+     * Its own statement rather than a join in alertScanInterfaces, and the
+     * scan calls it only while some flapping level is set - so a fleet that
+     * never turns the rule on pays nothing, and a refused read costs the
+     * flapping rule its evidence and nothing else.
+     */
+    alertScanLinkDrops: (minutes: number) => laneQuery<{ code: string; n: number }>('alerts', `
+        SELECT e.code, count(*)::int AS n
+          FROM link_events l
+          JOIN entities e ON e.id = l.entity_id
+         WHERE l.ts > now() - make_interval(mins => $1::int)
+           AND ${linkDropSql('l')}
+           AND e.code IS NOT NULL AND e.tracked
+         GROUP BY e.code`, [Math.max(1, Math.round(minutes))]),
+
+    /**
+     * The lines each device's address sent over the last `minutes`, for the
+     * log-rate rule (src/alerts/lograte.ts), from the counts kept by the
+     * sender and the minute (sql/slice74.sql): RECEIVED, so a flood the
+     * queue shed still counts. Three numbers an address, and the rule's
+     * windowLines makes the reading of them: `whole` is the minute in
+     * progress and the complete ones before it inside the window, `oldest`
+     * the minute the window is leaving, and `sec` how far into the minute
+     * the database's clock is - the one clock the counts' minutes and this
+     * read can both be held to.
+     *
+     * Only addresses a device is at, and only those that sent something:
+     * the scan reads the rest as zero. Called only while some log-rate
+     * level is set, so a fleet that never sets one pays nothing.
+     */
+    alertScanLogRates: (minutes: number) => laneQuery<{
+        host: string; whole: number; oldest: number; sec: number;
+    }>('alerts', `
+        WITH m AS (SELECT date_bin('1 minute', now(), 'epoch'::timestamptz) AS m0)
+        SELECT host(c.source_ip) AS host,
+               coalesce(sum(c.received) FILTER (WHERE c.minute > m.m0 - make_interval(mins => $1::int)), 0)::float8 AS whole,
+               coalesce(sum(c.received) FILTER (WHERE c.minute = m.m0 - make_interval(mins => $1::int)), 0)::float8 AS oldest,
+               extract(epoch FROM now() - m.m0)::float8 AS sec
+          FROM log_counts c CROSS JOIN m
+         WHERE c.minute >= m.m0 - make_interval(mins => $1::int)
+           AND c.source_ip IN (SELECT d.host FROM devices d WHERE d.enabled)
+         GROUP BY c.source_ip, m.m0`, [Math.max(1, Math.round(minutes))]),
 
     /**
      * The sensor half of the same roster, for the metric thresholds that
@@ -6613,20 +7959,9 @@ export const OPS = {
                -- the rules engine's, and the mismatch is silent: an unknown
                -- kind is skipped by evaluate() with no error, so a whole
                -- class of sensor would simply never alert. Mapped once, here.
-               CASE e.kind WHEN 'fs' THEN 'disk' WHEN 'gauge' THEN 'util'
-                           ELSE e.kind END AS kind,
-               CASE
-                   WHEN e.kind IN ('fs', 'mem')
-                       THEN CASE WHEN e.lv_v1 > 0
-                                 THEN round((100 * e.lv_v0 / e.lv_v1)::numeric, 1)::float8
-                                 ELSE NULL END
-                   ELSE e.lv_v0
-               END AS value,
-               CASE e.kind WHEN 'fs' THEN '%' WHEN 'mem' THEN '%' WHEN 'cpu' THEN '%'
-                           WHEN 'gauge' THEN '%' WHEN 'battery' THEN '%'
-                           WHEN 'temp' THEN 'C' WHEN 'fan' THEN 'rpm'
-                           WHEN 'runtime' THEN 's' WHEN 'power' THEN 'W'
-                           ELSE coalesce(e.extra->>'unit', '') END AS unit,
+               ${sensorKindSql('e.kind')} AS kind,
+               ${sensorValueSql('e.kind', 'e.lv_v0', 'e.lv_v1')} AS value,
+               ${sensorUnitSql('e')} AS unit,
                (e.lv_ts IS NOT NULL
                 AND e.lv_ts > now() - (d.poll_interval_s * 3 || ' seconds')::interval)
                    AS fresh,
@@ -6635,6 +7970,34 @@ export const OPS = {
           JOIN devices d ON d.id = e.device_id
          WHERE e.kind <> 'if' AND e.source = 'snmp' AND e.tracked = true
            AND d.enabled = true AND d.last_poll_ts IS NOT NULL`),
+
+    /**
+     * THE WATCHED SENSORS WITH NO READING (slice 76): each one's count of
+     * answered polls in a row without one, and its device's poll interval
+     * to turn the count into minutes. Only the rows above 0 - none in the
+     * steady state - of devices SNMP is still on for: a device whose SNMP
+     * was switched off keeps whatever count its last poll left, and that is
+     * not a sensor failing to answer.
+     *
+     * Its own statement, apart from the sensor view above, so that code
+     * arriving before sql/slice76.sql costs the scan this one rule (the
+     * caller freezes it) and never the sensor thresholds beside it.
+     *
+     * `current` says the count is being kept: the device was polled within
+     * three of its intervals, the sensor view's own freshness rule. A count
+     * is only as new as the last poll, and one that nothing has updated -
+     * the collector stopped, or SNMP just switched back on and the first
+     * poll not yet made - is neither a reason to raise nor, at 0 by
+     * absence, a reason to clear. The caller freezes on it.
+     */
+    alertScanBlankSensors: () => laneQuery<{ code: string; polls: number; poll_interval_s: number; current: boolean }>('alerts', `
+        SELECT e.code, e.lv_blank_polls AS polls, d.poll_interval_s,
+               d.last_poll_ts > now() - (d.poll_interval_s * 3 || ' seconds')::interval AS current
+          FROM entities e
+          JOIN devices d ON d.id = e.device_id
+         WHERE e.kind <> 'if' AND e.source = 'snmp' AND e.tracked = true
+           AND e.lv_blank_polls > 0 AND e.code IS NOT NULL
+           AND d.enabled = true AND d.snmp_enabled = true AND d.last_poll_ts IS NOT NULL`),
 
     /**
      * CHANGE FROM NORMAL (slice 65): every tracked temperature with a
@@ -6840,8 +8203,55 @@ const ALERT_COLUMNS = `id::text AS id, alert_key, state, severity, kind, host, c
  * the open occurrence of every repeating one, decided in one SQL function
  * that this predicate, the clear settlement and the wall all read.
  */
-const ALERT_IN_MAINTENANCE = `((alerts.host IS NOT NULL AND EXISTS (
-    SELECT 1 FROM maintenance_active(now()) w
+const ALERT_IN_MAINTENANCE = alertInMaintenanceAt('now()');
+
+/**
+ * The same question of ANOTHER moment: was this alert's device (or group, or
+ * room) inside a window at `at`, a SQL expression over the `alerts` row.
+ * Three readers, one text: the live gate above (now()), the clear settlement
+ * (alerts.cleared_ts - a short window can close between the clear and the
+ * next pass), and the alerts report's "held by a window" (the same moment,
+ * read back later). tools/test-alerts-report.ts pins the text it makes.
+ *
+ * A PAST moment is judged by the windows on record NOW: a repeating window
+ * made since reads as having covered earlier nights, and one removed since
+ * - or a one-shot cancelled, which deletes it - as never having been. The
+ * settlement asks within a day and writes down what it found (held_by,
+ * slice 75), so the report reads that record and asks this only of rows
+ * older than it, where it also requires that the raise was never sent.
+ */
+/**
+ * AN INCIDENT - one alert that raised - as the alerts report and the daily
+ * summary both read it (OPS.alertsReport says what told, held and messages
+ * mean). One text for the two, so a summary's "told, held, neither" and the
+ * report's cannot come to count differently; each caller adds its own WHERE
+ * on when the alert raised. `tz` and `logDays` are the caller's parameters,
+ * as "$3".
+ */
+export function alertIncidentSql(tz: string, logDays: string): string {
+    return `SELECT alerts.id::text AS id, alerts.alert_key, alerts.kind, alerts.host, alerts.label, alerts.severity,
+               to_char(alerts.raised_ts AT TIME ZONE ${tz}, 'YYYY-MM-DD') AS day,
+               (extract(hour FROM alerts.raised_ts AT TIME ZONE ${tz}) * 60
+                + extract(minute FROM alerts.raised_ts AT TIME ZONE ${tz}))::int AS minute,
+               extract(epoch FROM alerts.cleared_ts - alerts.raised_ts)::float8 AS open_s,
+               (alerts.notified_raise
+                AND (coalesce(n.raise_sent, 0) > 0
+                     OR alerts.raised_ts < now() - make_interval(days => ${logDays}::int))) AS told,
+               CASE WHEN alerts.held_by IS NOT NULL THEN alerts.held_by = 'maintenance'
+                    ELSE (alerts.state = 'cleared' AND NOT alerts.notified_raise
+                          AND ${alertInMaintenanceAt('alerts.cleared_ts')}) END AS held,
+               coalesce(n.sent, 0)::int AS messages, coalesce(n.failed, 0)::int AS failed
+          FROM alerts
+          LEFT JOIN LATERAL (
+              SELECT count(*) FILTER (WHERE nt.ok) AS sent, count(*) FILTER (WHERE NOT nt.ok) AS failed,
+                     count(*) FILTER (WHERE nt.ok AND nt.event <> 'clear') AS raise_sent
+                FROM notifications nt WHERE nt.alert_id = alerts.id
+          ) n ON true`;
+}
+
+export function alertInMaintenanceAt(at: string): string {
+    return `((alerts.host IS NOT NULL AND EXISTS (
+    SELECT 1 FROM maintenance_active(${at}) w
      WHERE (w.scope = 'all'
             OR (w.scope = 'device' AND w.target = alerts.host)
             OR (w.scope IN ('location', 'application') AND EXISTS (
@@ -6853,13 +8263,14 @@ const ALERT_IN_MAINTENANCE = `((alerts.host IS NOT NULL AND EXISTS (
   -- its location or application, so a window on that group - or on
   -- everything - holds it. Matched by its key, group:<scope>:<target>.
   OR (alerts.kind = 'group-down' AND EXISTS (
-    SELECT 1 FROM maintenance_active(now()) w
+    SELECT 1 FROM maintenance_active(${at}) w
      WHERE (w.scope = 'all' OR alerts.alert_key = 'group:' || w.scope || ':' || w.target)))
   -- A ROOM's change-from-normal alert (slice 65) is its location's the same
   -- way, keyed temp-room:location:<location>.
   OR (alerts.kind = 'temp-room' AND EXISTS (
-    SELECT 1 FROM maintenance_active(now()) w
+    SELECT 1 FROM maintenance_active(${at}) w
      WHERE (w.scope = 'all' OR alerts.alert_key = 'temp-room:' || w.scope || ':' || w.target))))`;
+}
 
 // Quiet 1 (slice 25): a STANDING policy - the alert raises, shows, and is
 // never delivered while a covering row exists. Same shape as the window

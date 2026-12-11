@@ -21,13 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
 import {
-    addressRefusal, assertionPasses, certDaysFrom, classifyNetError, classifyTlsAuth, codeExpected,
-    classifyIperfError, defaultCheckName, firstDueMs, inWindow, IPERF_CLIENT_INTERRUPTED, isPublicAddress, jsonPathGet, median,
-    mosEstimate, nextDueMs,
-    OUTCOME, outcomeName, outsideVerdict, parseCheckDef, parseFpingTimes, parseIperfOneWay, parseIperfTcp, throughputCostS,
-    throughputFits, voiceReading,
-    parseCheckName, parseExpect, sampleOf, scheduleOffsetMs, storedDef,
-    type HttpCheckDef, type TcpCheckDef, type ThroughputCheckDef, type VoiceCheckDef,
+    addressRefusal, assertionPasses, certDaysFrom, classifyIperfError, classifyNetError, classifyTlsAuth, codeExpected, CONFIRM_KINDS, confirmDelayMs, defaultCheckName, DOWN_OUTCOMES, firstDueMs, inWindow, IPERF_CLIENT_INTERRUPTED, isPublicAddress, jsonPathGet, median, mosEstimate, nextDueMs, OUTCOME, outcomeName, outsideVerdict, parseCheckDef, parseCheckName, parseExpect, parseFpingTimes, parseIperfOneWay, parseIperfTcp, sampleOf, scheduleOffsetMs, storedDef, throughputCostS, throughputFits, voiceReading, type HttpCheckDef, type TcpCheckDef, type ThroughputCheckDef, type VoiceCheckDef,
 } from '../src/checks/model.ts';
 import { PathGate, type Release } from '../src/checks/pathgate.ts';
 import { _lookupsInFlightForTests, _setLookupForTests, runCheck } from '../src/checks/probe.ts';
@@ -35,6 +29,7 @@ import { CheckScheduler, type ScheduledCheck } from '../src/checks/scheduler.ts'
 import { evaluate, resolveRuleInfo, buildOverrideIndex, type Condition, type RulesConfig } from '../src/alerts/rules.ts';
 import { scanServiceOf, type ServiceRow } from '../src/alerts/services.ts';
 import { DEFAULT_RULES } from '../src/alerts/scan.ts';
+import { step, type AlertRow, type MachineConfig } from '../src/alerts/machine.ts';
 import { maxOutstanding, sweepDurationMs } from '../src/collector/tcpcheck.ts';
 
 // An early exit without a verdict must read as FAILURE (the test-walk incident).
@@ -210,6 +205,104 @@ function schedule(): void {
     eq('a reload keeps each check on its grid - nothing re-fires', starts.length, before);
     s.setChecks([mk('C1', 60)]);
     eq('a removed check is gone', s.size, 1);
+
+    // THE CONFIRMING RUN (2026-11-22): a first failed run is followed by one
+    // more, soon, off the grid.
+    console.log('\nthe confirming run:');
+    eq('half a minute, or half the interval where that is sooner',
+        [confirmDelayMs(300_000), confirmDelayMs(60_000), confirmDelayMs(30_000), confirmDelayMs(45_000)], [30_000, 30_000, 15_000, 22_500]);
+    eq('web and TCP checks, not path tests', [...CONFIRM_KINDS].sort(), ['svc-http', 'svc-tcp']);
+    // Every case ticks ON the check's own grid point, worked out the way the
+    // schedule works it out, so no case depends on where a code's hash falls.
+    const gridOf = (code: string, intervalS: number, from: number): number =>
+        firstDueMs(from, intervalS * 1000, scheduleOffsetMs(code, intervalS * 1000));
+    {
+        const g0 = gridOf('F1', 300, 2_000_000);
+        let t = 2_000_000;
+        const ran: number[] = [];
+        const sch = new CheckScheduler(20, () => t, (_c, at) => { ran.push(at); });
+        sch.setChecks([mk('F1', 300)]);
+        t = g0; sch.tick();                                    // its first grid run
+        eq('one run on the grid', ran, [g0]);
+        t = g0 + 10_000; sch.finished('F1', { down: true });   // it timed out after ten seconds
+        t = g0 + 39_000; sch.tick();
+        eq('29 s after a first failure: nothing yet', ran.length, 1);
+        t = g0 + 40_000; sch.tick();
+        eq('30 s after: one more run, and it is counted', [ran.length, sch.confirms], [2, 1]);
+        t = g0 + 50_000; sch.finished('F1', { down: true });   // and that one failed too
+        t = g0 + 110_000; sch.tick();
+        eq('a second failure asks for nothing: the check is down and runs on its grid', [ran.length, sch.confirms], [2, 1]);
+        t = g0 + 300_000; sch.tick();
+        eq('the grid did not move: the next run is one interval after the first', ran, [g0, g0 + 40_000, g0 + 300_000]);
+        sch.finished('F1', { down: true });
+        t = g0 + 400_000; sch.tick();
+        eq('still down, still no extra run', [ran.length, sch.confirms], [3, 1]);
+        t = g0 + 600_000; sch.tick(); sch.finished('F1', { down: false });   // it answers again
+        t = g0 + 900_000; sch.tick(); sch.finished('F1', { down: true });    // and fails once more, later
+        t = g0 + 930_000; sch.tick();
+        eq('a failure after a run that did not fail is a first failure again', [ran.length, sch.confirms], [6, 2]);
+        sch.finished('F1', { down: false });
+        t = g0 + 1_050_000; sch.tick();
+        eq('the confirming run answered: nothing more is owed', ran.length, 6);
+    }
+    {
+        const g0 = gridOf('S1', 30, 3_000_000);
+        let t = 3_000_000;
+        const ran: number[] = [];
+        const sch = new CheckScheduler(20, () => t, (_c, at) => { ran.push(at); });
+        sch.setChecks([mk('S1', 30)]);
+        t = g0; sch.tick(); t = g0 + 1_000; sch.finished('S1', { down: true });
+        t = g0 + 15_000; sch.tick();
+        eq('a 30 s check: 14 s after a failure, nothing', ran.length, 1);
+        t = g0 + 16_000; sch.tick();
+        eq('15 s after: the confirming run', ran, [g0, g0 + 16_000]);
+        sch.finished('S1', { down: true });
+        t = g0 + 30_000; sch.tick();
+        eq('and the grid run comes at its own time, one interval after the first', ran, [g0, g0 + 16_000, g0 + 30_000]);
+    }
+    {
+        const g0 = gridOf('L1', 60, 4_000_000);
+        let t = 4_000_000;
+        const ran: number[] = [];
+        const sch = new CheckScheduler(20, () => t, (_c, at) => { ran.push(at); });
+        sch.setChecks([mk('L1', 60)]);
+        t = g0; sch.tick();
+        t = g0 + 45_000; sch.finished('L1', { down: true });   // a slow failure: the grid's next run is 15 s off
+        t = g0 + 60_000; sch.tick();
+        t = g0 + 80_000; sch.tick();
+        eq('when the grid\'s own next run comes sooner, it is the second opinion: no extra run', [ran, sch.confirms], [[g0, g0 + 60_000], 0]);
+    }
+    {
+        const g0 = gridOf('V1', 300, 5_000_000);
+        let t = 5_000_000;
+        const ran: number[] = [];
+        const sch = new CheckScheduler(20, () => t, (_c, at) => { ran.push(at); });
+        sch.setChecks([{ ...mk('V1', 300), kind: 'path-voice' }]);
+        t = g0; sch.tick(); sch.finished('V1', { down: true });
+        t = g0 + 60_000; sch.tick();
+        eq('a path test asks for no confirming run', [ran.length, sch.confirms], [1, 0]);
+    }
+    {
+        const g0 = gridOf('N1', 300, 6_000_000);
+        let t = 6_000_000;
+        const ran: number[] = [];
+        const sch = new CheckScheduler(20, () => t, (_c, at) => { ran.push(at); });
+        sch.setChecks([mk('N1', 300)]);
+        t = g0; sch.tick(); sch.finished('N1');                // nothing recorded: no evidence either way
+        t = g0 + 60_000; sch.tick();
+        eq('a run that recorded nothing asks for no confirming run', [ran.length, sch.confirms], [1, 0]);
+        t = g0 + 300_000; sch.tick(); sch.finished('N1', { down: true });
+        sch.setChecks([mk('N1', 300)]);                        // a reload between the failure and its second run
+        t = g0 + 330_000; sch.tick();
+        eq('a reload does not lose the confirming run a failure asked for', [ran, sch.confirms], [[g0, g0 + 300_000, g0 + 330_000], 1]);
+        sch.finished('N1', { down: true });
+        t = g0 + 600_000; sch.tick(); sch.finished('N1');      // a run that recorded nothing, while down
+        t = g0 + 900_000; sch.tick(); sch.finished('N1', { down: true });
+        t = g0 + 940_000; sch.tick();
+        eq('a run that recorded nothing does not make the next failure a first one', [ran.length, sch.confirms], [5, 1]);
+        sch.finished('gone', { down: true });
+        eq('a result for a check no longer scheduled is simply dropped', sch.size, 1);
+    }
 }
 
 function rules(): void {
@@ -227,12 +320,72 @@ function rules(): void {
 
     eq('a healthy https check with an assertion: four rules, all normal', sev(run(row({}))),
         { down: 'normal', content: 'normal', ms: 'normal', cert: 'normal' });
-    eq('a timeout: down crit, content and response time frozen (no answer, no evidence)',
-        sev(run(row({ lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null, lv_v2: null }))),
+    // Two failed runs in a row (2026-11-22, the operator): one is a lost packet.
+    const failed = { prev_v0: null, prev_v5: OUTCOME.timeout };
+    eq('two timeouts in a row: down crit, content and response time frozen (no answer, no evidence)',
+        sev(run(row({ lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null, lv_v2: null, ...failed }))),
         { down: 'crit', content: 'frozen', ms: 'frozen', cert: 'frozen' });
-    eq('the down label says why', run(row({ lv_v5: OUTCOME.refused })).get('down')?.label, 'edge portal: connection refused');
-    eq('a wrong status names the status', run(row({ lv_v5: OUTCOME['wrong-status'], lv_status: 503 })).get('down')?.label,
+    // (Frozen, not normal, since 2026-11-28: one failed run raises nothing,
+    // and it must not count toward CLEARING an alert that is open either.)
+    eq('ONE timeout after a good run is not down - the miss in 4,400 runs that sent two messages',
+        sev(run(row({ lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null, lv_v2: null }))),
+        { down: 'frozen', content: 'frozen', ms: 'frozen', cert: 'frozen' });
+    eq('and it carries no reason on a label nobody is being told about',
+        run(row({ lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null })).get('down')?.label, 'edge portal');
+    eq('a first run ever that fails is one run: not down',
+        sev(run(row({ lv_v5: OUTCOME.refused, lv_status: null, lv_v0: null, prev_v0: null, prev_v5: null }))).down, 'frozen');
+    eq('two failures of different kinds are still two runs not served: a refusal after a timeout is down',
+        sev(run(row({ lv_v5: OUTCOME.refused, lv_status: null, lv_v0: null, ...failed }))).down, 'crit');
+    eq('every down outcome counts as the run before, and nothing else does',
+        (Object.keys(OUTCOME) as Array<keyof typeof OUTCOME>).filter((k) =>
+            sev(run(row({ lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null, prev_v0: null, prev_v5: OUTCOME[k] }))).down === 'crit').sort(),
+        [...DOWN_OUTCOMES].sort());
+    eq('a run before that answered with the wrong content was an answer: a timeout after it is one failure',
+        sev(run(row({ lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null, prev_v5: OUTCOME['wrong-content'] }))).down, 'frozen');
+    eq('a good run after two failed ones is not down', sev(run(row({ ...failed }))).down, 'normal');
+    // ONE FAILED RUN ENDS NOTHING (2026-11-28, an outside review). Emitted as
+    // normal, a lone failure counted toward clearing an OPEN alert: an outage
+    // with one answered request in it was cleared by the failing run after.
+    {
+        const cfgM = { raiseScans: 2, clearScans: 2, missingScans: 20 };
+        const fail1 = { lv_v5: OUTCOME.timeout, lv_status: null, lv_v0: null, lv_v2: null };
+        const seq: Array<[string, Partial<ServiceRow>]> = [
+            ['a first failure', { ...fail1 }],
+            ['its confirming run, seen by a scan', { ...fail1, ...failed }],
+            ['the same run, seen by the next scan: raised', { ...fail1, ...failed }],
+            ['ONE run passes, seen by one scan', { prev_v0: null, prev_v5: OUTCOME.timeout }],
+            ['the next run fails again', { ...fail1 }],
+            ['and its confirming run', { ...fail1, ...failed }],
+        ];
+        let open: AlertRow | null = null;
+        const trail: string[] = [];
+        let at = Date.parse('2026-11-28T12:00:00Z');
+        for (const [, over] of seq) {
+            const c = run(row(over)).get('down') as Condition;
+            const r = step(open, c, cfgM, new Date(at));
+            at += 30_000;
+            if (r.action === 'insert' || r.action === 'update') open = r.row;
+            if (r.action === 'delete') open = null;
+            trail.push(`${open?.state ?? 'none'}${'event' in r && r.event ? `:${r.event}` : ''}`);
+        }
+        eq('an outage with one answered request in the middle: raised once, never cleared by a failing run, still open',
+            trail, ['none', 'pending', 'active:raise', 'clearing', 'clearing', 'active']);
+        // And it still clears when the service is back: two good runs.
+        for (const over of [{ prev_v0: null, prev_v5: OUTCOME.timeout }, {}] as Array<Partial<ServiceRow>>) {
+            const r = step(open, run(row(over)).get('down') as Condition, cfgM, new Date(at));
+            at += 30_000;
+            if (r.action === 'insert' || r.action === 'update') open = r.row;
+            trail.push(`${open?.state ?? 'none'}${'event' in r && r.event ? `:${r.event}` : ''}`);
+        }
+        eq('two good runs clear it, as before', trail.slice(-2), ['clearing', 'cleared:clear']);
+    }
+    eq('the down label says why - this run\'s reason', run(row({ lv_v5: OUTCOME.refused, ...failed })).get('down')?.label, 'edge portal: connection refused');
+    eq('a wrong status names the status', run(row({ lv_v5: OUTCOME['wrong-status'], lv_status: 503, ...failed })).get('down')?.label,
         'edge portal: unexpected status 503');
+    eq('a TCP check follows the same rule', [
+        sev(run(row({ kind: 'svc-tcp', tls: false, has_assertion: false, lv_v5: OUTCOME.refused, lv_status: null, lv_v0: null }))).down,
+        sev(run(row({ kind: 'svc-tcp', tls: false, has_assertion: false, lv_v5: OUTCOME.refused, lv_status: null, lv_v0: null, ...failed }))).down],
+        ['frozen', 'crit']);
     eq('wrong content: content crit, and NOT down - the operator\'s ruling',
         sev(run(row({ lv_v5: OUTCOME['wrong-content'] }))), { down: 'normal', content: 'crit', ms: 'normal', cert: 'normal' });
     eq('a body too big to judge is a content alert, not a pass', sev(run(row({ lv_v5: OUTCOME['too-large'] }))).content, 'crit');
@@ -243,16 +396,67 @@ function rules(): void {
         [sev(run(row({ lv_v0: 2900, prev_v0: 150 }))).ms, sev(run(row({ lv_v0: 9000, prev_v0: 150 }))).ms], ['normal', 'normal']);
     eq('the milder of the two decides: crit after warn is warn, warn after crit is warn',
         [sev(run(row({ lv_v0: 6000, prev_v0: 3000 }))).ms, sev(run(row({ lv_v0: 3000, prev_v0: 6000 }))).ms], ['warn', 'warn']);
-    eq('a run before that got no answer starts no streak, nor does a first run',
+    // A slow run with no answered run before it (2026-11-22, the operator):
+    // it starts no streak, and it ends none - frozen, where it was normal.
+    eq('a slow run whose run before got no answer starts no streak and ends none: frozen - and so is a slow first run',
         [sev(run(row({ lv_v0: 3000, prev_v0: null, prev_v5: OUTCOME.timeout }))).ms,
-            sev(run(row({ lv_v0: 3000, prev_v0: null, prev_v5: null }))).ms], ['normal', 'normal']);
+            sev(run(row({ lv_v0: 3000, prev_v0: null, prev_v5: null }))).ms], ['frozen', 'frozen']);
+    eq('a run in good time is an answer in good time, whatever came before it: normal',
+        [sev(run(row({ lv_v0: 150, prev_v0: null, prev_v5: OUTCOME.timeout }))).ms,
+            sev(run(row({ lv_v0: 150, prev_v0: null, prev_v5: null }))).ms], ['normal', 'normal']);
+    eq('the warn line is the line: 1,999 ms alone is normal, 2,000 alone is held',
+        [sev(run(row({ lv_v0: 1999, prev_v0: null, prev_v5: OUTCOME.timeout }))).ms,
+            sev(run(row({ lv_v0: 2000, prev_v0: null, prev_v5: OUTCOME.timeout }))).ms], ['normal', 'frozen']);
+    eq('held, it claims no reading and no level',
+        (({ value, threshold, severity }) => [value, threshold, severity])(run(row({ lv_v0: 3000, prev_v0: null, prev_v5: OUTCOME.timeout })).get('ms') as Condition),
+        [null, null, null]);
+    // THE WHOLE OF IT, THROUGH THE ALERT MACHINE: runs 30 s apart, each seen
+    // by six scans, an alert needing two scans to raise and two to clear.
+    const story = (runs: Array<[ms: number | null, outcome: number]>): string[] => {
+        const mc: MachineConfig = { raiseScans: 2, clearScans: 2, missingScans: 3 };
+        const events: string[] = [];
+        let alert: AlertRow | null = null;
+        let scans = 0;
+        runs.forEach(([ms, outcome], i) => {
+            const before = i > 0 ? runs[i - 1] as [number | null, number] : null;
+            const cond = run(row({
+                lv_v0: ms, lv_v5: outcome, lv_status: outcome === OUTCOME.ok ? 200 : null,
+                prev_v0: before ? before[0] : null, prev_v5: before ? before[1] : null,
+            })).get('ms') as Condition;
+            for (let k = 0; k < 6; k++) {
+                const act = step(alert, cond, mc, new Date(1_760_000_000_000 + (scans++) * 5000));
+                if (act.action === 'none') continue;
+                if (act.action === 'delete') { alert = null; continue; }
+                alert = act.row;
+                if (act.event) events.push(`${act.event} at run ${i + 1}`);
+                if (act.event === 'clear') alert = null;
+            }
+        });
+        return events;
+    };
+    const A = OUTCOME.ok, T = OUTCOME.timeout;
+    eq('a slow stretch with one run unanswered in the middle of it is ONE alert - raised once, cleared when it is fast again',
+        story([[150, A], [3000, A], [3100, A], [null, T], [2900, A], [3000, A], [150, A], [150, A]]), ['raise at run 3', 'clear at run 7']);
+    eq('and still slow when the run after the silence is slow too: nothing clears at all',
+        story([[150, A], [3000, A], [3100, A], [null, T], [2900, A], [3000, A], [3200, A]]), ['raise at run 3']);
+    eq('a fast run after the silence clears it, as it should',
+        story([[150, A], [3000, A], [3100, A], [null, T], [150, A], [150, A]]), ['raise at run 3', 'clear at run 5']);
+    eq('with no alert open, a slow run either side of a silence is still no streak',
+        story([[150, A], [3000, A], [null, T], [3000, A], [150, A]]), []);
+    eq('a streak is two answered runs: slow, silence, slow, slow raises on the last',
+        story([[3000, A], [null, T], [3000, A], [3100, A]]), ['raise at run 4']);
+    eq('several silences in a row, then slow again: held throughout',
+        story([[150, A], [3000, A], [3100, A], [null, T], [null, T], [null, T], [2900, A], [3000, A]]), ['raise at run 3']);
     eq('the value shown is this run\'s, and its threshold the level reached',
         (({ value, threshold }) => [value, threshold])(run(row({ lv_v0: 6000, prev_v0: 3000 })).get('ms') as Condition), [6000, 2000]);
     eq('certificate days are LOWER_IS_BAD: 10 warns, 5 is crit, an expired one is crit and down',
         [sev(run(row({ lv_v2: 10 }))).cert, sev(run(row({ lv_v2: 5 }))).cert,
             sev(run(row({ lv_v2: -3, lv_v5: OUTCOME['tls-expired'], lv_status: null, lv_v0: null }))).cert,
-            sev(run(row({ lv_v2: -3, lv_v5: OUTCOME['tls-expired'], lv_status: null, lv_v0: null }))).down],
+            sev(run(row({ lv_v2: -3, lv_v5: OUTCOME['tls-expired'], lv_status: null, lv_v0: null, prev_v0: null, prev_v5: OUTCOME['tls-expired'] }))).down],
         ['warn', 'crit', 'crit', 'crit']);
+    eq('an expired certificate is told by its own rule on the first run that sees it; down follows on the second',
+        (({ cert, down }) => [cert, down])(sev(run(row({ lv_v2: -3, lv_v5: OUTCOME['tls-expired'], lv_status: null, lv_v0: null })))),
+        ['crit', 'frozen']);
     eq('plain http has no certificate rule, and no assertion means no content rule',
         [...run(row({ tls: false, has_assertion: false })).keys()], ['down', 'ms']);
     eq('a stale check freezes everything - no evidence is not "up"',

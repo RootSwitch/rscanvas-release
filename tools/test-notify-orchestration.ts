@@ -26,7 +26,7 @@ process.env.ALERT_SYSLOG_PORT = String(port);
 process.env.ALERT_RENOTIFY_H = '4';
 
 const { OPS } = await import('../src/store/index.ts');
-const { retryPass, dispatchEvent, flushDigests, queuedEventGate } = await import('../src/alerts/notify.ts');
+const { retryPass, dispatchEvent, flushDigests, queuedEventGate, raiseDebtSince, sdEscape, syslogLine } = await import('../src/alerts/notify.ts');
 const { NotifyBudget, digestMessage } = await import('../src/alerts/notify-budget.ts');
 import type { AlertRecord } from '../src/store/ops.ts';
 
@@ -85,6 +85,12 @@ stub('alertsOwingEscalate', () => okRows(queues.escalate));
 stub('alertsOwingClear', () => okRows(queues.clear));
 stub('alertsOwingRenotify', () => okRows(queues.renotify));
 stub('channelsDelivered', () => okRows<Row>([]));
+// Who is told (alerts/routes.ts): no route and no list of the page's, so
+// every event here goes where the environment sends it - as before routes
+// existed, which tools/test-notify-routing.ts holds the other half of.
+stub('notifyRoutes', () => okRows<Row>([]));
+stub('notifyEveryone', () => okRows<Row>([]));
+stub('alertGroups', () => okRows<Row>([]));
 stub('logNotification', () => okRows<Row>([]));
 stub('markNotified', () => okRows<Row>([]));
 stub('markRenotified', () => okRows<Row>([]));
@@ -135,6 +141,78 @@ console.log('the notify pass, orchestrated offline\n');
     if (!cd.some((c) => (c.args[0] as string) === '4')) {
         ok('a renotify consults no delivered-channels - it goes to everyone');
     } else bad('renotify treated as a retry');
+    reset();
+}
+
+{
+    // A REMINDER THAT FAILED IS RETRIED (2026-11-28, an outside review). Its
+    // failure reopens the raise debt, and the retry asked which channels had
+    // delivered since the alert was RAISED: all of them, hours ago - so it
+    // settled the debt and sent nothing.
+    console.log('\na reminder that failed on a channel is retried on it:');
+    const raised = ago(600);
+    const reminded = ago(2);                       // the failed reminder's own stamp
+    let asked: { since: Date | null } = { since: null };
+    // The log as it stands: every channel delivered the RAISE, long ago;
+    // nothing has delivered since the reminder began.
+    stub('channelsDelivered', (_id: never, _events: never, since: never) => {
+        asked = { since: since as unknown as Date };
+        return okRows<Row>((since as unknown as Date).getTime() <= raised.getTime() + 60_000 ? [{ channel: 'syslog' }] : []);
+    });
+    queues = { raise: [alert('30', { notified_raise: false, raised_ts: raised, renotified_ts: reminded, last_attempt_ts: ago(30) })], escalate: [], clear: [], renotify: [] };
+    await retryPass(NOW);
+    await settle();
+    eq('the retry counts deliveries from the reminder, not from the raise', asked.since?.getTime(), reminded.getTime());
+    eq('so the channel that missed the reminder is sent it - it was skipped as "delivered" on the strength of the raise',
+        [eventsSent(), calls.filter((c) => c.op === 'markNotified').map((c) => [c.args[1], c.args[2]])], [['RAISE'], [['raise', true]]]);
+    reset();
+
+    // A raise that never got through, with no reminder since: counted from the raise, as ever.
+    queues = { raise: [alert('31', { notified_raise: false, raised_ts: raised, renotified_ts: null })], escalate: [], clear: [], renotify: [] };
+    await retryPass(NOW);
+    await settle();
+    eq('a raise debt with no reminder is still counted from the raise', asked.since?.getTime(), raised.getTime());
+    eq('and a channel that delivered it is not sent it again', eventsSent(), []);
+    reset();
+    eq('raiseDebtSince: the later of the two stamps, and the raise when there is no reminder or an older one',
+        [raiseDebtSince({ raised_ts: raised, renotified_ts: reminded })?.getTime(), raiseDebtSince({ raised_ts: raised, renotified_ts: null })?.getTime(),
+            raiseDebtSince({ raised_ts: reminded, renotified_ts: raised })?.getTime(), raiseDebtSince({ raised_ts: null, renotified_ts: reminded })],
+        [reminded.getTime(), raised.getTime(), reminded.getTime(), null]);
+
+    // The stamp a reminder leaves is when its dispatch BEGAN: what it delivered is on record after it.
+    stub('channelsDelivered', () => okRows<Row>([]));
+    let loggedAt = 0;
+    stub('logNotification', () => { loggedAt = Date.now(); return okRows<Row>([]); });
+    const t0 = Date.now();
+    queues = { raise: [], escalate: [], clear: [], renotify: [alert('32', { raised_ts: ago(600) })] };
+    await retryPass(NOW);
+    await settle();
+    const stamp = calls.find((c) => c.op === 'markRenotified')?.args[1] as Date | undefined;
+    eq('a reminder is stamped no later than its own first delivery was logged',
+        [eventsSent(), stamp !== undefined && stamp.getTime() >= t0 && stamp.getTime() <= loggedAt], [['RENOTIFY'], true]);
+    stub('logNotification', () => okRows<Row>([]));
+    reset();
+}
+
+{
+    // ONE DATAGRAM IS ONE LINE (2026-11-28). An event alert's host is a name a
+    // syslog sender chose; a line break in it went into the structured data
+    // of the forwarded line and out on the wire.
+    console.log('\na forwarded line is one line, whatever the alert carries:');
+    queues = {
+        raise: [alert('40', { notified_raise: false, kind: 'event', host: 'evil\r\n<34>1 2026-01-01T00:00:00Z fw sshd 1 - - forged', code: 'a"b]c\\d' })],
+        escalate: [], clear: [], renotify: [],
+    };
+    await retryPass(NOW);
+    await settle();
+    const got = received[0] ?? '';
+    eq('one datagram, and no line break in it', [received.length, /[\r\n]/.test(got)], [1, false]);
+    eq('the host arrives with the break as a space, inside its quotes', got.includes('host="evil <34>1 2026-01-01T00:00:00Z fw sshd 1 - - forged"'), true);
+    eq('a quote, a bracket and a backslash in a value are still escaped', got.includes('code="a\\"b\\]c\\\\d"'), true);
+    eq('sdEscape on its own: control characters to one space, then the three escapes',
+        [sdEscape('a\u0000\u001fb'), sdEscape('x\u2028y\u0085z'), sdEscape('q"]\\')], ['a b', 'x y z', 'q\\"\\]\\\\']);
+    eq('syslogLine never returns a line break, whatever its parts hold',
+        /[\r\n\u0085\u2028\u2029]/.test(syslogLine(134, 't', 'h\nx', 'app', 1, 'raise', '[sd a="b\r\nc"]', 'msg\u2028more')), false);
     reset();
 }
 

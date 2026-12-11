@@ -13,6 +13,7 @@
 
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import http from 'node:http';
 import { isIP } from 'node:net';
 import { loadTlsPair, createWebServer, TlsConfigError } from './http/tls.ts';
@@ -30,25 +31,39 @@ import { currentResidency, DISKSTATS_AVAILABLE } from './residency.ts';
 import * as auth from './auth/index.ts';
 import { authorize, type Principal } from './auth/authorize.ts';
 import { parseIpValue, parseQuery } from './search/grammar.ts';
+import { barFrame, barStartMs, fillBars, parseTzMin } from './search/bars.ts';
+import { ceilMinute, minuteOf, MINUTE_MS } from './syslog/logcounts.ts';
 import { generateCode } from './collector/codes.ts';
 import { mintSecret, hashToken, principalForToken, tokenFromRequest } from './auth/tokens.ts';
-import { channelConfig, isNotifyConfigSane } from './alerts/notify.ts';
+import {
+    channelConfig, isNotifyConfigSane, loadRouting, sendTest, whoIsTold, mailRelaySet, sendSummaryMail, type Routing,
+} from './alerts/notify.ts';
+import {
+    summaryDue, summaryPeriod, summaryMessage, summaryState, checkSummarySettings, atText, changeWords,
+    SUMMARY_DEFAULT_MINUTE, OPEN_MAX, LIST_MAX,
+    type SummarySettings, type SummaryRecord, type SummaryFacts, type Period,
+} from './alerts/daily-summary.ts';
+import { CHANGE_FIELD_WORDS } from './collector/identity.ts';
+import { checkRoute, parseEmailList, topicProblem, MAX_ADDRESSES } from './alerts/routes.ts';
 import { csvRow, inventoryHeader, parseCsv, headerIndex } from './export/csv.ts';
 import { planRemoval, gateRemoval, normalizeNames, normalizeMode } from './devices/removal.ts';
 import { compileRule, parseRuleScope, scopeWords, type RuleScopeKind } from './alerts/events.ts';
 import {
     suggestLocations, selectForAdd, selectForForce, locationAssignments,
-    normalizeProbeRequest, probedName, addOutcome, normalizeExplicitName, probeStanding,
+    normalizeProbeRequest, normalizePollInterval, probedName, probedFor, addOutcome, normalizeExplicitName, probeStanding,
     standingFields, parseOnboardChoices, trackedFor, goneSensors,
 } from './devices/onboard.ts';
 import { encrypt, decrypt, credentialStoreReady, CredentialKeyMissing } from './credentials/crypto.ts';
-import { validateProfile, isPermittedEnvRef, type ProfileView } from './credentials/profiles.ts';
+import { validateProfile, isPermittedEnvRef, secretsFit, type ProfileView } from './credentials/profiles.ts';
 import { loadRulesConfig } from './alerts/scan.ts';
 import { mergeOverrides } from './alerts/overrides.ts';
+import { clearLine } from './alerts/hysteresis.ts';
 import { GROUP_KIND, OUTSIDE_VALUE, parseGroupKey } from './alerts/groups.ts';
-import { buildOverrideIndex, resolveRuleInfo, IF_RULE_KINDS, BOOL_RULE_KINDS, PATH_RULE_KINDS, SERVICE_RULE_KINDS, THROUGHPUT_RULE_KINDS } from './alerts/rules.ts';
+import { buildOverrideIndex, resolveRuleInfo, IF_RULE_KINDS, BOOL_RULE_KINDS, PATH_RULE_KINDS, SERVICE_RULE_KINDS, THROUGHPUT_RULE_KINDS, DISCARD_SHARE_KIND } from './alerts/rules.ts';
 import { classifyTempSensor, participation, BASELINE_MIN_HOURS, TEMP_CHANGE_KIND, TEMP_ROOM_KIND } from './alerts/tempchange.ts';
 import { fanStopState, FAN_STOPPED_KIND } from './alerts/fanstop.ts';
+import { noReadingState, holdPolls, blankMinutes, NO_READING_KIND } from './alerts/noreading.ts';
+import { thresholdAdvice } from './alerts/advice.ts';
 import { estimateGrowth } from './store/growth.ts';
 import { expandCidr } from './devices/cidr.ts';
 import { guessStencil, STENCIL_NAMES } from './export/stencil.ts';
@@ -62,7 +77,9 @@ import { serializeMetrics } from './health/metrics.ts';
 import { SUPPORTED_CHECKS, isOutsideTarget } from './collector/reach.ts';
 import { planSensorRepin, type SensorExtra } from './collector/sensors.ts';
 import { ENTITY_CAPS } from './collector/caps.ts';
+import { linkView } from './collector/linkchange.ts';
 import { PING_LOSS_KIND } from './alerts/pingloss.ts';
+import { LOG_RATE_KIND, logRateRule, logRateWindow, windowLines } from './alerts/lograte.ts';
 import {
     defaultCheckName, isCheckKind, isPathKind, OUTCOME_TEXT, outcomeName, parseCheckDef, parseCheckName, storedDef,
     throughputFits,
@@ -71,7 +88,7 @@ import {
 } from './checks/model.ts';
 import {
     sendJson, sendJsonGzip, enforce, readJsonBody, readBodyOr400, containsNul, clientIp, inetOrNull, BODY_CAP_BULK, BODY_CAP_DOC, securityHeaders,
-    crossSiteRefusal,
+    crossSiteRefusal, HOST_SHAPE, clientFault,
 } from './http/respond.ts';
 import * as authRoutes from './http/routes-auth.ts';
 import * as exportRoutes from './http/routes-export.ts';
@@ -79,16 +96,21 @@ import * as exportJobs from './export/jobs.ts';
 import {
     isPartitionHealthy, isFrontierHealthy, isJobsHealthy, isHeartbeatHealthy,
     isKernelDropFree, evaluateWorkers, isDbSelfHealthy, isRetentionEnforcing, isNotifyDelivering, isPollRecording,
-    type IngestStats, type CollectorStats, type JobsStats, type DbSelfState,
+    isSummaryDelivering,
+    type IngestStats, type CollectorStats, type JobsStats, type DbSelfState, type SummaryHealth,
 } from './workers/protocol.ts';
 import {
     DASHBOARD_WINDOWS, parseWindowHours, bytesFromHourlyBps, countFromHourlyRate, coverage, trend,
     reportLines, reportCsv, isDay, isTimeZone,
 } from './reports/traffic.ts';
+import { makeZoneResolver, unknownZoneDetail } from './reports/zones.ts';
 import { parseReportKind, REPORT_KINDS, serviceCsv, serviceLines, SERVICE_COLUMNS } from './reports/services.ts';
 import { availabilityCsv, availabilityLines, leftOutTransient, parseAvailabilityGroup } from './reports/availability.ts';
+import { alertsCsv, alertsLines, alertsTotals, parseAlertsGroup } from './reports/alerts.ts';
+import { cleanTyped, filterLines, hardwareCsv, hardwareLines, hardwareSummary, summaryWords } from './reports/hardware.ts';
 import { answerCache, type Answer } from './reports/answer-cache.ts';
 import { normalizeRepeat, describeRepeat } from './alerts/maintenance-schedule.ts';
+import { windowPattern, OFFER_DAYS, type KeyRaise, type WindowPattern } from './alerts/window-offer.ts';
 import { safeLogArgs } from './logsafe.ts';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -117,6 +139,31 @@ const DASHBOARD_TOP_N = 10;
 const DASHBOARD_WARM_IDLE_MS = 24 * 3600_000;
 type DashboardAnswer = Answer<Record<string, unknown>>;
 const dashboards = answerCache(computeDashboard);
+
+// A browser's zone name, as one the database knows (reports/zones.ts): the
+// runtime's list and PostgreSQL's differ on the tz database's older names.
+// A throw - the database away - is "could not be asked", never a crash here.
+const zones = makeZoneResolver({
+    known: async (names) => {
+        try {
+            const r = await OPS.timeZonesKnown(names);
+            return r.ok ? r.rows.map((x) => x.name) : null;
+        } catch {
+            return null;
+        }
+    },
+});
+
+/** The zone a report's queries use for `tz`, or null with the refusal already
+ *  sent: 400 when the database knows no name for it, 503 when it could not be
+ *  asked. `tz` has passed isTimeZone. */
+async function queryZone(res: http.ServerResponse, tz: string): Promise<string | null> {
+    const z = await zones.resolve(tz);
+    if (z.ok) return z.zone;
+    if (z.why === 'unknown') sendJson(res, 400, { ok: false, detail: unknownZoneDetail(tz) });
+    else sendJson(res, 503, { ok: false, detail: 'the store could not be asked about that time zone - try again' });
+    return null;
+}
 let dashboardLastAsked = 0;
 let dashboardWarming = false;
 const REPORT_MAX_INTERFACES = 50;
@@ -124,6 +171,9 @@ const REPORT_MAX_DAYS = 366;
 /** A services report names at most this many checks; none named is every
  *  check of its kind, which a fleet of sites will usually want. */
 const REPORT_MAX_CHECKS = 500;
+/** An alerts report covers at most this many raised alerts. Past it the
+ *  report is refused, with the number, rather than handed over short. */
+const REPORT_MAX_INCIDENTS = 20_000;
 /** An acknowledgement's note (slice 62): a ticket number or a sentence. */
 const ACK_NOTE_MAX = 200;
 /** Restarts the device page lists (slice 62). */
@@ -488,8 +538,222 @@ async function dbSelfState(): Promise<DbSelfState | null> {
     };
 }
 
-async function health(res: http.ServerResponse, deep: boolean): Promise<void> {
-    const channels = channelConfig();
+/**
+ * Who is told, as the main thread last read it (alerts/notify.ts
+ * loadRouting): for the health verdict, which asks "does this channel have
+ * anybody to tell" of the page's lists as well as the environment's, and
+ * for the Notifications section. Read at most twice a minute, and dropped
+ * the moment a route or a list is saved, so a save shows at once.
+ */
+let routingRead: { at: number; value: Routing } | null = null;
+async function currentRouting(): Promise<Routing> {
+    if (routingRead !== null && Date.now() - routingRead.at < 30_000) return routingRead.value;
+    const value = await loadRouting('interactive');
+    routingRead = { at: Date.now(), value };
+    return value;
+}
+
+// --- the daily summary email (PATH-TO-BETA2 item 8) ---------------------------
+//
+// alerts/daily-summary.ts decides when one is due, what it covers and what it
+// says; the store keeps the setting and the record (sql/slice79.sql). THIS
+// thread owns the clock and the send, and that is a decision: RSCanvas's own
+// health - a line of every summary - is worked out here from the workers'
+// reports and nowhere else (healthState), and the page's "send one now" has
+// to be the same code as the one that goes by itself. The work is a handful
+// of bounded reads on the interactive lane and one message, once a day. A
+// read the lane refuses is a failed try, like a relay that refuses, and is
+// tried again on the same curve.
+
+/** How often the clock is looked at: a summary goes inside this long of its time. */
+const SUMMARY_TICK_MS = 20_000;
+/** The most raises one summary counts; past it the message says "more than". */
+const SUMMARY_MAX_INCIDENTS = 2000;
+
+interface SummaryRow { settings: SummarySettings; record: SummaryRecord; updatedBy: string | null; updatedTs: Date | null }
+
+/** The setting and its record as last read, and why the last read was refused - for the health verdict. */
+let summarySeen: { atMs: number; row: SummaryRow } | null = null;
+let summaryUnread: string | null = null;
+let summaryBusy = false;
+let summaryBusyLooks = 0;
+
+/** The zone this machine keeps: where a setting nobody has saved yet would be read. */
+function boxZone(): string {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return isTimeZone(tz) ? tz : 'UTC';
+}
+
+async function readSummary(): Promise<SummaryRow | { refused: string }> {
+    const r = await OPS.dailySummary();
+    if (!r.ok) { summaryUnread = r.reason; return { refused: r.reason }; }
+    const x = r.rows[0];
+    const row: SummaryRow = x === undefined ? {
+        // No row: never saved. Off, with nobody on its list.
+        settings: { enabled: false, atMinute: SUMMARY_DEFAULT_MINUTE, tz: boxZone(), emails: [] },
+        record: { sentTs: null, sentDay: null, tryTs: null, tryOk: null, tryDetail: null, tries: 0 },
+        updatedBy: null, updatedTs: null,
+    } : {
+        settings: { enabled: x.enabled, atMinute: x.at_minute, tz: isTimeZone(x.tz) ? x.tz : 'UTC', emails: [...x.emails] },
+        record: { sentTs: x.sent_ts, sentDay: x.sent_day, tryTs: x.try_ts, tryOk: x.try_ok, tryDetail: x.try_detail, tries: x.tries },
+        updatedBy: x.updated_by, updatedTs: x.updated_ts,
+    };
+    summarySeen = { atMs: Date.now(), row };
+    summaryUnread = null;
+    return row;
+}
+
+function summaryHealth(): SummaryHealth {
+    const row = summarySeen?.row;
+    return {
+        uptimeMs: Date.now() - STARTED,
+        readAgeMs: summarySeen === null ? null : Date.now() - summarySeen.atMs,
+        readReason: summaryUnread,
+        enabled: row?.settings.enabled ?? false,
+        relay: mailRelaySet(),
+        tries: row?.record.tries ?? 0,
+        tryDetail: row?.record.tryDetail ?? null,
+        sentTs: row?.record.sentTs?.toISOString() ?? null,
+    };
+}
+
+/** The setting and its record as the page shows them. */
+function summaryForPage(row: SummaryRow): Record<string, unknown> {
+    const relay = mailRelaySet();
+    return {
+        enabled: row.settings.enabled, at: atText(row.settings.atMinute), tz: row.settings.tz, emails: row.settings.emails,
+        relay, state: summaryState(row.settings, row.record, Date.now(), relay),
+        sentTs: row.record.sentTs, tryTs: row.record.tryTs, tryOk: row.record.tryOk, tryDetail: row.record.tryDetail,
+        tries: row.record.tries, updatedBy: row.updatedBy, updatedTs: row.updatedTs,
+    };
+}
+
+/**
+ * What a summary of this period has to say, read now. Seven bounded reads,
+ * one after another - the interactive lane is the pages' - and RSCanvas's
+ * own health by the function /api/health answers with. A read the store
+ * refuses stops it, named; health that cannot be worked out does not: the
+ * summary says so and goes.
+ */
+async function summaryFacts(period: Period, tz: string): Promise<SummaryFacts | { refused: string }> {
+    const from = new Date(period.fromMs), to = new Date(period.toMs);
+    const open = await OPS.summaryOpen(OPEN_MAX);
+    if (!open.ok) return { refused: `open alerts: ${open.reason}` };
+    const devices = await OPS.summaryDevices(LIST_MAX);
+    if (!devices.ok) return { refused: `devices: ${devices.reason}` };
+    // The stored name is the saving browser's; the query takes the name the
+    // database has for that zone. If it cannot be asked the name goes as it
+    // is, and a refusal is named below as any other.
+    const z = await zones.resolve(tz);
+    const incidents = await OPS.summaryIncidents(from, to, z.ok ? z.zone : tz, SUMMARY_MAX_INCIDENTS + 1, CONFIG.alertRetentionDays);
+    if (!incidents.ok) return { refused: `raises: ${incidents.reason}` };
+    const activity = await OPS.summaryActivity(from, to);
+    if (!activity.ok) return { refused: `messages: ${activity.reason}` };
+    const restarts = await OPS.summaryRestarts(from, to, LIST_MAX);
+    if (!restarts.ok) return { refused: `restarts: ${restarts.reason}` };
+    const changes = await OPS.summaryChanges(from, to, LIST_MAX);
+    if (!changes.ok) return { refused: `changes: ${changes.reason}` };
+    const certs = await OPS.summaryCerts(50);
+    if (!certs.ok) return { refused: `certificates: ${certs.reason}` };
+    let problems: string[] | null = null;
+    try { problems = (await healthState()).problems; } catch { problems = null; }
+    const d0 = devices.rows[0];
+    return {
+        host: os.hostname(), tz, nowMs: period.toMs, period,
+        open: open.rows.map((a) => ({
+            severity: a.severity, label: a.label, raisedMs: a.raised_ts === null ? null : a.raised_ts.getTime(), acked: a.acked,
+        })),
+        openTotal: open.rows[0]?.total ?? 0, openCrit: open.rows[0]?.crits ?? 0,
+        devices: d0?.devices ?? 0, downTotal: d0?.down ?? 0, transientDown: d0?.transient_down ?? 0,
+        down: devices.rows.filter((d) => d.name !== null).map((d) => ({
+            name: d.name as string, sinceMs: d.since === null ? null : d.since.getTime(), muted: d.muted,
+        })),
+        problems,
+        incidents: incidents.rows.slice(0, SUMMARY_MAX_INCIDENTS), incidentsCut: incidents.rows.length > SUMMARY_MAX_INCIDENTS,
+        clearedFromBefore: activity.rows[0]?.cleared_before ?? 0,
+        deliveries: activity.rows.filter((r) => r.channel !== null).map((r) => ({ channel: r.channel as string, sent: r.sent, failed: r.failed })),
+        restarts: restarts.rows.map((r) => ({ name: r.name, tsMs: r.ts.getTime(), planned: r.planned })),
+        restartsTotal: restarts.rows[0]?.total ?? 0,
+        changes: changes.rows.map((c) => ({ name: c.name, fields: changeWords(c.fields, CHANGE_FIELD_WORDS), ports: c.ports })),
+        changesTotal: changes.rows[0]?.total ?? 0,
+        certs: certs.rows.map((c) => ({ name: c.name, days: c.days })),
+    };
+}
+
+/** The message a summary made now would be: the daily one's, or one sent by hand. */
+async function makeSummary(row: SummaryRow, byHand: boolean, nowMs: number):
+    Promise<{ ok: true; subject: string; body: string; period: Period } | { ok: false; detail: string }> {
+    const period = summaryPeriod(row.record.sentTs, nowMs, byHand);
+    const facts = await summaryFacts(period, row.settings.tz);
+    if ('refused' in facts) return { ok: false, detail: `it could not be made - the store refused (${facts.refused})` };
+    return { ok: true, ...summaryMessage(facts), period };
+}
+
+/**
+ * One look at the clock. Reads the setting, and when a summary is due:
+ * claims the send (so two processes send one), makes it, sends it, and
+ * writes down how it went. One at a time - a send can outlast a look, and a
+ * look that finds one running does nothing, which is counted and said when
+ * it goes on.
+ *
+ * AT LEAST ONCE, by choice: the record is written after the relay answers,
+ * so a process that dies in between sends the day's summary again when it
+ * comes back. A missing summary is the signal this exists to give; a
+ * repeated one costs a reader a glance.
+ */
+async function summaryTick(): Promise<void> {
+    if (shuttingDown) return;
+    if (summaryBusy) {
+        summaryBusyLooks++;
+        if (summaryBusyLooks % 9 === 0) log(`daily summary: a send has been running for ${summaryBusyLooks} looks (${Math.round(summaryBusyLooks * SUMMARY_TICK_MS / 60_000)} min)`);
+        return;
+    }
+    summaryBusy = true;
+    summaryBusyLooks = 0;
+    try {
+        const row = await readSummary();
+        if ('refused' in row) return;                 // Health says so when it lasts
+        const due = summaryDue(row.settings, row.record, Date.now());
+        // On with no relay is Health's to say: there is nothing to try.
+        if (!due.due || !mailRelaySet()) return;
+        const claim = await OPS.claimDailySummary(row.record.tryTs);
+        // No row: another process moved the try first. Refused: the next look.
+        if (!claim.ok || claim.rows.length === 0) return;
+        const nowMs = Date.now();
+        const made = await makeSummary(row, false, nowMs);
+        const sent = made.ok ? await sendSummaryMail(made.subject, made.body, row.settings.emails) : { ok: false, detail: made.detail };
+        // The record, tried three times: a summary sent and not written down
+        // is sent again in three minutes.
+        let recorded = false;
+        let why = '';
+        for (let i = 0; i < 3 && !recorded; i++) {
+            if (i > 0) await new Promise((r) => setTimeout(r, 2000));
+            // WRITE-IN-LOOP-OK: ONE statement, retried only while the lane
+            // refuses it - at most three times a summary, once a day.
+            const rec = await OPS.recordDailySummary(sent.ok, sent.detail, new Date(nowMs), due.day);
+            recorded = rec.ok;
+            if (!rec.ok) why = rec.reason;
+        }
+        log(`daily summary for ${due.day}: ${sent.ok ? `sent to ${row.settings.emails.length} address(es)` : `NOT sent (${sent.detail})`}`
+            + (made.ok ? `, covering ${Math.round((made.period.toMs - made.period.fromMs) / 360_000) / 10} h` : '')
+            + (recorded ? '' : ` - and its record was refused (${why})${sent.ok ? ': it will be sent again' : ''}`));
+        await readSummary();
+    } catch (err) {
+        log('daily summary: the look failed:', (err as Error).message);
+    } finally {
+        summaryBusy = false;
+    }
+}
+
+/**
+ * RSCanvas's own health: every verdict, and the problems among them. For
+ * /api/health, and for the daily summary, which says the same thing by mail.
+ */
+async function healthState(): Promise<{
+    channels: ReturnType<typeof channelConfig>; threads: HeartbeatStats[]; worstGap: number; anyOver: boolean;
+    dbSelf: DbSelfState | null; problems: string[];
+}> {
+    const channels = channelConfig(await currentRouting());
     const threads: HeartbeatStats[] = [hb.stats()];
     if (ingestStats) threads.push(ingestStats.heartbeat);
     // Rule 6: a heartbeat in EVERY thread. The export worker only exists once
@@ -600,9 +864,16 @@ async function health(res: http.ServerResponse, deep: boolean): Promise<void> {
         isNotifyConfigSane(channels),
         // ...and a configured one that has stopped getting through.
         isNotifyDelivering(jobsStats?.notifyChannels),
+        // ...and the one message that belongs to no alert (alerts/daily-summary.ts).
+        isSummaryDelivering(summaryHealth()),
         ...isDbSelfHealthy(dbSelf),
     ];
     const problems = verdicts.filter((v) => !v.healthy).map((v) => (v as { problem: string }).problem);
+    return { channels, threads, worstGap, anyOver, dbSelf, problems };
+}
+
+async function health(res: http.ServerResponse, deep: boolean): Promise<void> {
+    const { channels, threads, worstGap, anyOver, dbSelf, problems } = await healthState();
 
     // Residency costs a sleep, so it is opt-in via ?deep=1 rather than being
     // paid on every poll. It is still ON the health endpoint rather than in a
@@ -621,6 +892,8 @@ async function health(res: http.ServerResponse, deep: boolean): Promise<void> {
         // inferred, because "why was I not alerted" deserves a visible answer
         // and this is the cheapest place to give one.
         notifications: channels,
+        // The daily summary as this thread last saw it (alerts/daily-summary.ts).
+        dailySummary: summaryHealth(),
         heartbeat: {
             thresholdMs: CONFIG.heartbeatThresholdMs,
             worstGapMsAcrossThreads: worstGap,
@@ -782,6 +1055,12 @@ async function search(res: http.ServerResponse, params: URLSearchParams): Promis
         return;
     }
 
+    const tz = parseTzMin(params.get('tzmin'));
+    if (!tz.ok) {
+        sendJson(res, 400, { ok: false, reason: 'bad-filter', detail: tz.detail });
+        return;
+    }
+
     const filters: SearchFilters = filtersFrom(window, params);
 
     // Count before fetch, so the operator learns the result is 400,000 rows
@@ -828,13 +1107,37 @@ async function search(res: http.ServerResponse, params: URLSearchParams): Promis
         return;
     }
 
+    // THE COUNT, BY TIME (SLICE-LOG-RATE-PLAN.md step 1): one statement gives
+    // the total and the bars over the results, so they cannot disagree. A
+    // count that was refused or ran out of time leaves both out and says
+    // which - until now a missing total was silent, and "200 messages" with
+    // no "of" read as all there were.
     let total: string | null = null;
     let countTiming: unknown = null;
+    let bars: {
+        fromMs: number; toMs: number; startMs: number; sec: number; counts: number[]; via: 'scan' | 'counts';
+    } | null = null;
+    let countRefused: string | null = null;
     if (wantCount) {
-        const counted = await OPS.countMessages(filters);
+        const counted = await OPS.countMessagesByTime(filters, tz.tzMin);
         if (counted.ok) {
-            total = counted.rows[0]?.n ?? null;
+            total = counted.total;
             countTiming = counted.timing;
+            bars = {
+                // The window the count ran over (after:/before: may have
+                // narrowed the one asked for), then the first bar's start
+                // and every bar's width and count.
+                fromMs: counted.from.getTime(), toMs: counted.to.getTime(),
+                startMs: barStartMs(counted.frame, 0), sec: counted.frame.sec, counts: counted.counts,
+                // Whether the lines were counted or the counts kept of them
+                // were read (sql/slice74.sql). The numbers are the same; a
+                // drill that wants to prove so needs to know which it got.
+                via: counted.via,
+            };
+        } else {
+            countRefused = counted.reason === 'statement-timeout'
+                ? 'counting them ran out of time' : counted.reason === 'busy'
+                    ? 'too many searches were running to count them' : 'they could not be counted';
         }
     }
 
@@ -885,6 +1188,8 @@ async function search(res: http.ServerResponse, params: URLSearchParams): Promis
         window: { from: window.from.toISOString(), to: window.to.toISOString() },
         returned: result.rowCount,
         total,
+        ...(bars !== null ? { bars } : {}),
+        ...(countRefused !== null ? { countRefused } : {}),
         ...(hints.length > 0 ? { hints } : {}),
         // Wait and execution, always apart. A lane whose wait time is not
         // reported will hide the 20.7s failure again.
@@ -914,6 +1219,7 @@ const STATIC_FILES: Record<string, { file: string; type: string }> = {
     '/dom.js': { file: 'dom.js', type: 'text/javascript; charset=utf-8' },
     '/parse.js': { file: 'parse.js', type: 'text/javascript; charset=utf-8' },
     '/service-health.js': { file: 'service-health.js', type: 'text/javascript; charset=utf-8' },
+    '/alert-page.js': { file: 'alert-page.js', type: 'text/javascript; charset=utf-8' },
     '/charts.js': { file: 'charts.js', type: 'text/javascript; charset=utf-8' },
     '/themes.js': { file: 'themes.js', type: 'text/javascript; charset=utf-8' },
     // Slice 32: the device-type artwork. Served like themes.js and for the
@@ -986,9 +1292,6 @@ const SCHEME = tlsPair === null ? 'http' : 'https';
 // An explicit setting wins either way: 0 behind a proxy that strips TLS
 // before this process, 1 to force it behind one that terminates.
 if (tlsPair !== null && process.env.COOKIE_SECURE === undefined) process.env.COOKIE_SECURE = '1';
-
-/** host[:port] - a bracketed IPv6 literal or an RFC 3986 reg-name/IPv4. */
-const HOST_SHAPE = /^(\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+)(:[0-9]{1,5})?$/;
 
 const server = createWebServer(tlsPair, (req, res) => {
     // A CONSTANT BASE, AND A PARSE THAT CANNOT THROW OUT OF HERE (2026-10-01,
@@ -1177,6 +1480,7 @@ const server = createWebServer(tlsPair, (req, res) => {
             });
             res.writeHead(200, {
                 'content-type': 'application/openmetrics-text; version=1.0.0; charset=utf-8',
+                'cache-control': 'no-store',
                 ...securityHeaders(tlsPair !== null),
             });
             res.end(body);
@@ -1360,6 +1664,17 @@ const server = createWebServer(tlsPair, (req, res) => {
                             // clearBandThreshold. The provenance line above
                             // already shows the threshold then and now.)
                         };
+                        // WHERE IT CLEARS (2026-11-24): an open alert with
+                        // levels says the line its reading has to pass and
+                        // whether the reading is held short of it now - a
+                        // disk at 89.5% against 90 sat open for hours with
+                        // the level and the counter on its page and not the
+                        // 87 it had to get under. Not for a muted rule,
+                        // whose alert leaves another way.
+                        if (info.levels !== null && !info.muted && (a.state === 'active' || a.state === 'clearing')) {
+                            const clear = clearLine(a.kind, a.threshold, info.levels, a.value);
+                            if (clear !== null) provenance = { ...provenance, clear };
+                        }
                     }
                 } catch { /* garnish - the page renders without it */ }
             }
@@ -1378,7 +1693,38 @@ const server = createWebServer(tlsPair, (req, res) => {
                     };
                 }
             }
-            sendJson(res, 200, { ok: true, alert: { ...a, ...provenance, ...(group ? { group } : {}) }, history: history.rows });
+            // THE SAME TIME, NIGHT AFTER NIGHT (src/alerts/window-offer.ts):
+            // what this alert's raises over the last week say - said from
+            // three nights near one time, with a repeating window on its
+            // device offered from five of the last seven. Asked for with
+            // `tz`, the zone the page is read in, which is the zone a window
+            // made from that page is kept in. Garnish like the rest: a
+            // refused read leaves the line off, never the page.
+            let pattern: WindowPattern | null = null;
+            const patternTz = url.searchParams.get('tz');
+            const patternZone = patternTz !== null && isTimeZone(patternTz) ? await zones.resolve(patternTz) : null;
+            if (patternZone !== null && patternZone.ok) {
+                try {
+                    const raises = await OPS.alertKeyRaises(a.alert_key, patternZone.zone, OFFER_DAYS);
+                    if (raises.ok) {
+                        const rows: KeyRaise[] = raises.rows.map((r) => ({
+                            day: r.day, minute: r.minute, openS: r.open_s, covered: r.covered === true,
+                        }));
+                        pattern = windowPattern(rows, a.host);
+                        // A window already holds it: name the ones its device has.
+                        if (pattern !== null && pattern.state === 'held' && a.host !== null) {
+                            const s = await OPS.deviceSchedules(a.host);
+                            if (s.ok && s.rows.length > 0) {
+                                pattern = windowPattern(rows, a.host, s.rows.map((x) =>
+                                    `${describeRepeat(x.days, x.start_time, x.minutes)}${x.scope === 'device' ? '' : ` (its ${x.scope}, ${x.target})`}`));
+                            }
+                        }
+                    }
+                } catch { /* garnish - the page renders without it */ }
+            }
+            sendJson(res, 200, {
+                ok: true, alert: { ...a, ...provenance, ...(group ? { group } : {}) }, history: history.rows, pattern,
+            });
             return;
         }
         // ACKNOWLEDGE (slice 62): "I am on this", with an optional note. The
@@ -1542,6 +1888,51 @@ const server = createWebServer(tlsPair, (req, res) => {
             });
             return;
         }
+        // HOW MUCH THIS DEVICE LOGS (sql/slice74.sql; SLICE-LOG-RATE-PLAN
+        // step 2): the lines received from its address in the last five
+        // minutes, and the last 24 hours as bars cut the way the Logs
+        // page's are, so a bar here opens the Logs page on its lines. Log
+        // data, so it asks what the Logs page asks. The few minutes are the
+        // log-rate rule's window and its reading of it (step 3), so the
+        // number here is the one a level is judged against.
+        if (path === '/api/device/logs' && method === 'GET') {
+            if (!enforce(res, principal, 'syslog.read')) return;
+            const name = url.searchParams.get('name') ?? '';
+            if (name === '') { sendJson(res, 400, { ok: false, detail: 'name is required' }); return; }
+            const tz = parseTzMin(url.searchParams.get('tzmin'));
+            if (!tz.ok) { sendJson(res, 400, { ok: false, detail: tz.detail }); return; }
+            const now = Date.now();
+            // From a whole minute: the counts are by the minute, and a
+            // minute cut in half by the window's start has no half.
+            const from = new Date(ceilMinute(now - 24 * 3_600_000));
+            const to = new Date(now);
+            const frame = barFrame(from, to, tz.tzMin);
+            // "The last five minutes", as the log-rate rule reads them
+            // (alerts/lograte.ts windowLines): this minute so far, the whole
+            // ones before it, and a share of the minute the window is leaving.
+            const windowMin = logRateWindow(CONFIG.logRateWindowMin);
+            const lastFrom = new Date(minuteOf(now) - (windowMin - 1) * MINUTE_MS);
+            const r = await OPS.deviceLogCounts(name, from, to, frame.sec, tz.tzMin * 60, lastFrom);
+            if (!r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
+            const address = r.rows.find((x) => x.k === 'address')?.b ?? null;
+            if (address === null) { sendJson(res, 404, { ok: false, detail: `no device is named "${name}"` }); return; }
+            const filled = fillBars(frame, r.rows.filter((x) => x.k === 'bar')
+                .map((x) => ({ b: x.b ?? '', n: x.n ?? '0' })));
+            sendJson(res, 200, {
+                ok: true, device: name, address,
+                windowMin,
+                windowLines: windowLines(
+                    Number(r.rows.find((x) => x.k === 'last')?.n ?? 0),
+                    Number(r.rows.find((x) => x.k === 'oldest')?.n ?? 0),
+                    (now - minuteOf(now)) / 1000),
+                total: filled.total,
+                bars: {
+                    fromMs: from.getTime(), toMs: to.getTime(),
+                    startMs: barStartMs(frame, 0), sec: frame.sec, counts: filled.counts,
+                },
+            });
+            return;
+        }
         if (path === '/api/device/rtt' && method === 'GET') {
             if (!enforce(res, principal, 'devices.read')) return;
             const name = url.searchParams.get('name') ?? '';
@@ -1643,16 +2034,18 @@ const server = createWebServer(tlsPair, (req, res) => {
             }
             const tz = url.searchParams.get('tz') ?? 'UTC';
             if (!isTimeZone(tz)) { sendJson(res, 400, { ok: false, detail: 'tz must be a time zone name, e.g. America/Chicago' }); return; }
+            const zone = await queryZone(res, tz);
+            if (zone === null) return;
             const csv = url.searchParams.get('format') === 'csv';
             const f = await OPS.rollupFrontier();
             if (!f.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${f.reason})` }); return; }
             const frontier = f.rows[0]?.through_ts ?? null;
-            const r = frontier === null ? null : await OPS.trafficReport(codes, fromDay, toDay, tz, new Date(frontier));
+            const r = frontier === null ? null : await OPS.trafficReport(codes, fromDay, toDay, zone, new Date(frontier));
             if (r !== null && !r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
             const lines = reportLines(r === null ? [] : r.rows);
             if (csv) {
                 res.writeHead(200, {
-                    'content-type': 'text/csv; charset=utf-8',
+                    'content-type': 'text/csv; charset=utf-8', 'x-content-type-options': 'nosniff',
                     'content-disposition': `attachment; filename="rscanvas-traffic-${fromDay}-to-${toDay}.csv"`,
                     'cache-control': 'no-store',
                 });
@@ -1696,16 +2089,18 @@ const server = createWebServer(tlsPair, (req, res) => {
             }
             const tz = url.searchParams.get('tz') ?? 'UTC';
             if (!isTimeZone(tz)) { sendJson(res, 400, { ok: false, detail: 'tz must be a time zone name, e.g. America/Chicago' }); return; }
+            const zone = await queryZone(res, tz);
+            if (zone === null) return;
             const f = await OPS.rollupFrontier();
             if (!f.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${f.reason})` }); return; }
             const frontier = f.rows[0]?.through_ts ?? null;
             const r = frontier === null ? null
-                : await OPS.serviceReport([...REPORT_KINDS[kind]], codes, fromDay, toDay, tz, new Date(frontier));
+                : await OPS.serviceReport([...REPORT_KINDS[kind]], codes, fromDay, toDay, zone, new Date(frontier));
             if (r !== null && !r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
             const lines = serviceLines(kind, r === null ? [] : r.rows);
             if (url.searchParams.get('format') === 'csv') {
                 res.writeHead(200, {
-                    'content-type': 'text/csv; charset=utf-8',
+                    'content-type': 'text/csv; charset=utf-8', 'x-content-type-options': 'nosniff',
                     'content-disposition': `attachment; filename="rscanvas-${kind}-${fromDay}-to-${toDay}.csv"`,
                     'cache-control': 'no-store',
                 });
@@ -1744,15 +2139,17 @@ const server = createWebServer(tlsPair, (req, res) => {
             }
             const tz = url.searchParams.get('tz') ?? 'UTC';
             if (!isTimeZone(tz)) { sendJson(res, 400, { ok: false, detail: 'tz must be a time zone name, e.g. America/Chicago' }); return; }
+            const zone = await queryZone(res, tz);
+            if (zone === null) return;
             const f = await OPS.pingRollupFrontier();
             if (!f.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${f.reason})` }); return; }
             const frontier = f.rows[0]?.through_ts ?? null;
-            const r = frontier === null ? null : await OPS.availabilityReport(fromDay, toDay, tz, new Date(frontier));
+            const r = frontier === null ? null : await OPS.availabilityReport(fromDay, toDay, zone, new Date(frontier));
             if (r !== null && !r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
             const lines = availabilityLines(r === null ? [] : r.rows, group);
             if (url.searchParams.get('format') === 'csv') {
                 res.writeHead(200, {
-                    'content-type': 'text/csv; charset=utf-8',
+                    'content-type': 'text/csv; charset=utf-8', 'x-content-type-options': 'nosniff',
                     'content-disposition': `attachment; filename="rscanvas-availability-${group}-${fromDay}-to-${toDay}.csv"`,
                     'cache-control': 'no-store',
                 });
@@ -1765,6 +2162,85 @@ const server = createWebServer(tlsPair, (req, res) => {
                 lines,
                 transient: leftOutTransient(r === null ? [] : r.rows),
             });
+            return;
+        }
+        if (path === '/api/report/alerts' && method === 'GET') {
+            // THE ALERTS REPORT (IDEAS-2026-10-15 item 5's companion, and
+            // IDEAS-2026-11-12's "what a window held"): every alert raised
+            // in the period, by alert, device or kind, noisiest first - how
+            // often it raised, whether its raise was sent or a maintenance
+            // window held it, the messages it cost, how long it lasts and
+            // whether it keeps the same time of day. Arithmetic in
+            // src/reports/alerts.ts; the other reports' limits, and the
+            // alerts page's right, since it is that page's history summed.
+            if (!enforce(res, principal, 'alerts.read')) return;
+            const group = parseAlertsGroup(url.searchParams.get('group'));
+            if (group === null) { sendJson(res, 400, { ok: false, detail: 'group is alert, device or kind' }); return; }
+            const fromDay = url.searchParams.get('from');
+            const toDay = url.searchParams.get('to');
+            if (!isDay(fromDay) || !isDay(toDay) || fromDay > toDay) {
+                sendJson(res, 400, { ok: false, detail: 'from and to must be dates (YYYY-MM-DD), from not after to' });
+                return;
+            }
+            if ((Date.parse(toDay) - Date.parse(fromDay)) / 86_400_000 > REPORT_MAX_DAYS) {
+                sendJson(res, 400, { ok: false, detail: `a report covers at most ${REPORT_MAX_DAYS} days` });
+                return;
+            }
+            const tz = url.searchParams.get('tz') ?? 'UTC';
+            if (!isTimeZone(tz)) { sendJson(res, 400, { ok: false, detail: 'tz must be a time zone name, e.g. America/Chicago' }); return; }
+            const zone = await queryZone(res, tz);
+            if (zone === null) return;
+            const r = await OPS.alertsReport(fromDay, toDay, zone, REPORT_MAX_INCIDENTS + 1, CONFIG.alertRetentionDays);
+            if (!r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
+            if (r.rows.length > REPORT_MAX_INCIDENTS) {
+                // Never a short report that reads as a whole one.
+                sendJson(res, 400, { ok: false, detail: `more than ${REPORT_MAX_INCIDENTS.toLocaleString('en-US')} alerts were raised in this period - choose a shorter one` });
+                return;
+            }
+            const lines = alertsLines(r.rows, group);
+            if (url.searchParams.get('format') === 'csv') {
+                res.writeHead(200, {
+                    'content-type': 'text/csv; charset=utf-8', 'x-content-type-options': 'nosniff',
+                    'content-disposition': `attachment; filename="rscanvas-alerts-${group}-${fromDay}-to-${toDay}.csv"`,
+                    'cache-control': 'no-store',
+                });
+                res.end(alertsCsv(lines, group));
+                return;
+            }
+            sendJson(res, 200, { ok: true, group, from: fromDay, to: toDay, tz, lines, totals: alertsTotals(r.rows) });
+            return;
+        }
+        if (path === '/api/report/hardware' && method === 'GET') {
+            // THE HARDWARE REPORT (slice 78, PATH-TO-BETA2 item 7): every
+            // device with its model, its serial number and what it runs -
+            // the agent's values, or the ones an operator typed, which win
+            // (src/reports/hardware.ts). Not a period's report: it is what
+            // is known now. `q` filters it, for the page and the CSV alike.
+            //
+            // TWO RIGHTS. Reading it is devices.read. The CSV is
+            // hardware.export - operator and up - and each one is an audit
+            // row with the count and the filter: the logs' split, for the
+            // one file here that holds every serial number.
+            const csv = url.searchParams.get('format') === 'csv';
+            if (!enforce(res, principal, csv ? 'hardware.export' : 'devices.read')) return;
+            const q = (url.searchParams.get('q') ?? '').slice(0, 200);
+            const r = await OPS.hardwareReport();
+            if (!r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
+            const all = hardwareLines(r.rows);
+            const lines = filterLines(all, q);
+            if (csv) {
+                await auth.audit(principal, 'hardware.export', q.trim() === '' ? 'all' : `filter:${q.trim()}`,
+                    { rows: lines.length, of: all.length }, inetOrNull(clientIp(req)));
+                res.writeHead(200, {
+                    'content-type': 'text/csv; charset=utf-8', 'x-content-type-options': 'nosniff',
+                    'content-disposition': `attachment; filename="rscanvas-hardware-${new Date().toISOString().slice(0, 10)}.csv"`,
+                    'cache-control': 'no-store',
+                });
+                res.end(hardwareCsv(lines));
+                return;
+            }
+            const summary = hardwareSummary(lines);
+            sendJson(res, 200, { ok: true, q, of: all.length, lines, summary, words: summaryWords(summary) });
             return;
         }
         // --- event alert rules (slice 10) ----------------------------------
@@ -1848,7 +2324,21 @@ const server = createWebServer(tlsPair, (req, res) => {
             if (!enforce(res, principal, 'alertrule.read')) return;
             const rules = await OPS.listEventRules();
             if (!rules.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${rules.reason})` }); return; }
-            sendJson(res, 200, { ok: true, rules: rules.rows });
+            // EACH ROW WITH THE GUARD'S VERDICT ON IT AS IT STANDS TODAY, by the
+            // function the ingest worker arms with: `refused` for a rule it
+            // will not arm (a row written by hand, or a guard that has since
+            // learned a shape), `risk` for one it arms and would not accept
+            // new. Neither was visible anywhere but the worker's log.
+            sendJson(res, 200, {
+                ok: true,
+                rules: rules.rows.map((r) => {
+                    const c = compileRule({
+                        id: r.id, name: r.name, pattern: r.pattern, isRegex: r.is_regex,
+                        source: r.source as 'any' | 'syslog' | 'trap', severity: r.severity as 'warn' | 'crit',
+                    }, { stored: true });
+                    return { ...r, refused: c.ok ? null : c.detail, risk: c.ok ? c.compiled.warning ?? null : null };
+                }),
+            });
             return;
         }
         // --- CREDENTIAL PROFILES (SLICE-CREDENTIALS-PLAN) -----------------------
@@ -1962,7 +2452,18 @@ const server = createWebServer(tlsPair, (req, res) => {
             }
             const w = await OPS.updateCredentialProfileSecrets(name, community, authKey, privKey);
             if (!w.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${w.reason})` }); return; }
-            if (w.rows.length === 0) { sendJson(res, 404, { ok: false, detail: `no profile named "${name}"` }); return; }
+            const was = w.rows[0];
+            if (was === undefined) { sendJson(res, 404, { ok: false, detail: `no profile named "${name}"` }); return; }
+            // Nothing was written: the secret sent is not one this profile
+            // has (a community for an SNMPv3 profile used to be stored and
+            // reported as done). The statement and secretsFit hold one rule;
+            // the function words it.
+            if (was.updated === 0) {
+                const fit = secretsFit(name, was.version, was.v3_level,
+                    { community: community !== null, v3AuthKey: authKey !== null, v3PrivKey: privKey !== null });
+                sendJson(res, 400, { ok: false, detail: fit.ok ? `nothing was changed on "${name}"` : fit.detail });
+                return;
+            }
             await auth.audit(principal, 'credential.rotate', name, {}, inetOrNull(clientIp(req)));
             credentialsChanged();
             // SAID AT THE MOMENT OF THE RISK, not in a document nobody opens.
@@ -2086,6 +2587,37 @@ const server = createWebServer(tlsPair, (req, res) => {
                 sendJson(res, 400, { ok: false, detail: 'an enabled override needs a warn or a crit level - to suspend the rule instead, send enabled:false' });
                 return;
             }
+            // A LOG-RATE LEVEL IS A NUMBER OF LINES, one or more. Zero would
+            // be met by a device that never logs - set everywhere, an alert
+            // on every device - and the scan reads such a level as none
+            // (alerts/lograte.ts), so the list would show a number that does
+            // nothing. Refused rather than stored. And it is a device's
+            // rule: there is no sensor for a code to name.
+            if (kind === LOG_RATE_KIND) {
+                if (code !== null) {
+                    sendJson(res, 400, { ok: false, detail: 'a log rate level is set on a device or everywhere - it takes no code' });
+                    return;
+                }
+                if (enabled && ((warn !== null && warn < 1) || (crit !== null && crit < 1))) {
+                    sendJson(res, 400, { ok: false, detail: 'a log rate level is a number of lines, 1 or more' });
+                    return;
+                }
+            }
+            // THE SHARE OF TRAFFIC DISCARDS MUST REACH is one number, a
+            // percentage, kept as this kind's `warn` (rules.ts
+            // DISCARD_SHARE_KIND). A crit level would be stored and do
+            // nothing; a share over 100 can never be met, which is a mute of
+            // the discards rule wearing another name. 0 is allowed: it is
+            // "judge this port's discards on their rate alone".
+            const share = kind === DISCARD_SHARE_KIND;
+            if (share && crit !== null) {
+                sendJson(res, 400, { ok: false, detail: 'the share of traffic is one number, sent as warn - it takes no crit' });
+                return;
+            }
+            if (share && enabled && (warn === null || warn < 0 || warn > 100)) {
+                sendJson(res, 400, { ok: false, detail: 'the share of traffic is a percentage from 0 to 100 (0 judges discards on their rate alone)' });
+                return;
+            }
             const note = typeof body.note === 'string' && body.note.trim() !== '' ? body.note.trim().slice(0, 200) : null;
             const w = await OPS.upsertThresholdOverride(kind, host, code, warn, crit, enabled, note);
             if (!w.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${w.reason})` }); return; }
@@ -2094,10 +2626,14 @@ const server = createWebServer(tlsPair, (req, res) => {
                 { kind, host, code, warn, crit, enabled }, inetOrNull(clientIp(req)));
             sendJson(res, 200, {
                 ok: true, id: w.rows[0]?.id,
-                detail: enabled
-                    ? (yesNo ? `${target}: alerting on - live on the next scan`
-                        : `${target}: warn ${warn ?? '-'} / crit ${crit ?? '-'} - live on the next scan`)
-                    : `${target}: rule suspended - live on the next scan`,
+                detail: share
+                    ? (enabled && (warn ?? 0) > 0
+                        ? `${target}: discards alert from ${warn}% of the traffic - live on the next scan`
+                        : `${target}: discards judged on their rate alone - live on the next scan`)
+                    : enabled
+                        ? (yesNo ? `${target}: alerting on - live on the next scan`
+                            : `${target}: warn ${warn ?? '-'} / crit ${crit ?? '-'} - live on the next scan`)
+                        : `${target}: rule suspended - live on the next scan`,
             });
             return;
         }
@@ -2119,6 +2655,43 @@ const server = createWebServer(tlsPair, (req, res) => {
             const target = o.code ? `code ${o.code}` : o.host ? `${o.host}/${o.kind}` : `every ${o.kind}`;
             await auth.audit(principal, 'threshold.delete', target, { kind: o.kind, host: o.host, code: o.code }, inetOrNull(clientIp(req)));
             sendJson(res, 200, { ok: true, detail: `${target}: override removed - the next tier or the default applies on the next scan` });
+            return;
+        }
+        // THE THRESHOLD ADVISOR (src/alerts/advisor.ts): what a level would
+        // have done to one sensor or interface rule over the raw history
+        // kept - where its reading sat, the level beyond which nothing would
+        // have alerted, and the alerts the levels asked about would have
+        // raised. A question, not a write: nothing is set here, and the
+        // answer is the alert machine's own, replayed. Behind the rules'
+        // read permission, like the list of overrides it advises on.
+        //
+        // `kind` is the rule's (the collector's fs and gauge are taken as
+        // the engine's disk and util, as the write path takes them); warn
+        // and crit are the levels asked about, either or neither. `code` is
+        // the sensor's, the port's or the check's; the log rate is a
+        // device's rule and takes `device`, its name, in place of one.
+        if (path === '/api/thresholds/history' && method === 'GET') {
+            if (!enforce(res, principal, 'alertrule.read')) return;
+            const code = (url.searchParams.get('code') ?? '').trim();
+            const device = (url.searchParams.get('device') ?? '').trim();
+            const rawKind = (url.searchParams.get('kind') ?? '').trim();
+            const kind = rawKind === 'fs' ? 'disk' : rawKind === 'gauge' ? 'util' : rawKind;
+            if (kind === LOG_RATE_KIND ? device === '' : code === '') {
+                sendJson(res, 400, { ok: false, detail: kind === LOG_RATE_KIND ? 'device is required' : 'code is required' }); return;
+            }
+            const level = (name: string): number | null | undefined => {
+                const raw = url.searchParams.get(name);
+                if (raw === null || raw.trim() === '') return null;
+                const n = Number(raw);
+                return Number.isFinite(n) ? n : undefined;
+            };
+            const warn = level('warn'), crit = level('crit');
+            if (warn === undefined || crit === undefined) {
+                sendJson(res, 400, { ok: false, detail: 'warn and crit must be numbers, or absent' }); return;
+            }
+            const a = await thresholdAdvice(code, kind, warn === null && crit === null ? null : { warn, crit }, device);
+            if (!a.ok) { sendJson(res, a.status, { ok: false, detail: a.detail }); return; }
+            sendJson(res, 200, { ok: true, code, ...(kind === LOG_RATE_KIND ? { device } : {}), kind, lines: a.lines, advice: a.advice, capped: a.capped });
             return;
         }
 
@@ -2252,6 +2825,31 @@ const server = createWebServer(tlsPair, (req, res) => {
             // with the engine. try/catch because this is garnish: a refusal
             // costs the annotation, never the page.
             let entities: Array<Record<string, unknown>> = rows.rows as unknown as Array<Record<string, unknown>>;
+            // WHEN EACH PORT LAST CHANGED (slice 72, SLICE-LINK-BOUNCE-PLAN.md
+            // step 2): what is known, in one of five words the page spells
+            // out (linkchange.ts linkView), and the bounces the last day
+            // recorded. Decided here, from the row and its record, so the
+            // page cannot say "stable" where the agent said nothing. The
+            // five columns it is made from stay on the server; a row that
+            // is not a tracked interface carries none of it.
+            {
+                const ms = (v: unknown): number | null => (v instanceof Date ? v.getTime() : null);
+                const agentUndated = entities.some((r) => r.undated_ts != null);
+                entities = entities.map((row) => {
+                    const { lc_ticks, lc_ts, bounces_24h, undated_ts, dated_seen_ts, ...r } = row;
+                    if (r.kind !== 'if' || r.tracked !== true) return r;
+                    const v = linkView({
+                        lcTicks: lc_ticks == null ? null : Number(lc_ticks), atMs: ms(lc_ts),
+                        undatedMs: ms(undated_ts), datedSeenMs: ms(dated_seen_ts), agentUndated,
+                    });
+                    const bounces = Number(bounces_24h ?? 0);
+                    return {
+                        ...r,
+                        lastChange: { state: v.state, ts: v.ts === null ? null : new Date(v.ts).toISOString() },
+                        ...(bounces > 0 ? { bounces24h: bounces } : {}),
+                    };
+                });
+            }
             // The interface rules' effective defaults (env merged over the
             // shipped ones), so the page's per-interface form can prefill
             // what applies without a second fetch. Null when resolution
@@ -2288,6 +2886,16 @@ const server = createWebServer(tlsPair, (req, res) => {
                     deviceRowId: string | null; fleetRowId: string | null;
                 } | null;
             } | null = null;
+            // HOW MUCH IT LOGS (SLICE-LOG-RATE-PLAN step 3): the level that
+            // governs this device and which tier set it, the fleet's answer
+            // with this device's own row gone, both rows' ids, and the
+            // window the level is a count over.
+            let logRate: {
+                windowMin: number; source: string; muted: boolean;
+                levels: { warn: number | null; crit: number | null } | null;
+                fleet: { warn: number | null; crit: number | null } | null;
+                deviceRowId: string | null; fleetRowId: string | null;
+            } | null = null;
             // CHANGE FROM NORMAL (slice 65), the device's part: whether its
             // own row has taken it out, and the fleet's two switches (one
             // sensor, a room) with their rows' ids. Each temperature's own
@@ -2306,6 +2914,12 @@ const server = createWebServer(tlsPair, (req, res) => {
                     'if-errors': cfg.ifRules.errors ?? null,
                     'if-discards': cfg.ifRules.discards ?? null,
                     'if-util': cfg.ifRules.util ?? null,
+                    // Link flapping has no shipped level (alerts/linkflap.ts):
+                    // null here is "off until you set one".
+                    'if-flap': cfg.ifRules.flap ?? null,
+                    // The share of traffic discards must also reach
+                    // (rules.ts): `warn` is the percentage.
+                    [DISCARD_SHARE_KIND]: cfg.ifRules.discardShare ?? null,
                 };
                 const ld = resolveRuleInfo(idx, cfg, 'if-down', null, name);
                 const own = orows.ok
@@ -2350,6 +2964,17 @@ const server = createWebServer(tlsPair, (req, res) => {
                         } : null,
                     };
                 }
+                const lr = logRateRule(idx, cfg, name);
+                const lrFleet = logRateRule(buildOverrideIndex((cfg.overrides ?? []).filter((o) =>
+                    !(o.kind === LOG_RATE_KIND && o.scope === 'host-kind' && o.host === name))), cfg, name);
+                const lrRow = (host: string | null) => (orows.ok
+                    ? orows.rows.find((o) => o.kind === LOG_RATE_KIND && o.host === host && o.code === null)?.id ?? null : null);
+                logRate = {
+                    windowMin: logRateWindow(CONFIG.logRateWindowMin),
+                    source: lr.source, muted: lr.muted, levels: lr.levels,
+                    fleet: lrFleet.levels,
+                    deviceRowId: lrRow(name), fleetRowId: lrRow(null),
+                };
                 const tcRow = (kind: string, host: string | null) => (orows.ok
                     ? orows.rows.find((o) => o.kind === kind && o.host === host && o.code === null) ?? null : null);
                 const tcDev = tcRow(TEMP_CHANGE_KIND, name);
@@ -2372,7 +2997,9 @@ const server = createWebServer(tlsPair, (req, res) => {
                     // The week and the stencil (slice 65) ride the query for
                     // every row and are wanted on a temperature's `change`
                     // alone - a 600-port chassis would carry five nulls a port.
-                    const { base_hours, base_med, base_q1, base_q3, stencil, ...r } = row;
+                    // A sensor's blank polls and the poll interval (slice 76)
+                    // ride it the same way, and become `noReading` below.
+                    const { base_hours, base_med, base_q1, base_q3, stencil, lv_blank_polls, poll_interval_s, ...r } = row;
                     if (r.code === null || r.code === undefined) return r;
                     // INTERFACE RULES ON THE ROW (2026-09-23, operator: "no
                     // obvious way to mute alerts on individual interfaces").
@@ -2385,7 +3012,7 @@ const server = createWebServer(tlsPair, (req, res) => {
                     if (r.kind === 'if') {
                         const rules: Record<string, { source: string; muted: boolean; warn: number | null; crit: number | null }> = {};
                         let differs = false;
-                        for (const k of IF_RULE_KINDS) {
+                        for (const k of [...IF_RULE_KINDS, DISCARD_SHARE_KIND]) {
                             const info = resolveRuleInfo(idx, cfg, k, String(r.code), name);
                             rules[k] = {
                                 source: info.source, muted: info.muted,
@@ -2395,22 +3022,23 @@ const server = createWebServer(tlsPair, (req, res) => {
                         }
                         return differs ? { ...r, ifRules: rules } : r;
                     }
-                    // A SERVICE CHECK'S FOUR RULES (slice 58), shipped only
-                    // when one differs from the default - the interface
-                    // rows' quiet-norm rule - so a muted check says MUTED on
-                    // its card.
+                    // A SERVICE CHECK'S RULES (slice 58), each with what
+                    // governs it - a muted check says MUTED on its card, and
+                    // the card's alerts form (2026-11-22) opens on the
+                    // levels in force. Shipped with every check, where the
+                    // interface rows ship theirs only when one differs from
+                    // the default: a device has a handful of checks, not six
+                    // hundred ports, and the form has to say the default too.
                     if (r.source === 'probe') {
                         const rules: Record<string, { source: string; muted: boolean; warn: number | null; crit: number | null }> = {};
-                        let differs = false;
                         for (const k of r.kind === 'path-voice' ? PATH_RULE_KINDS : r.kind === 'path-tput' ? THROUGHPUT_RULE_KINDS : SERVICE_RULE_KINDS) {
                             const info = resolveRuleInfo(idx, cfg, k, String(r.code), name);
                             rules[k] = {
                                 source: info.source, muted: info.muted,
                                 warn: info.levels?.warn ?? null, crit: info.levels?.crit ?? null,
                             };
-                            if (info.source !== 'default' && info.source !== 'none') differs = true;
                         }
-                        return differs ? { ...r, checkRules: rules } : r;
+                        return { ...r, checkRules: rules };
                     }
                     // A TEMPERATURE'S CHANGE FROM NORMAL (slice 65): its
                     // class by name, whether it takes part and what said
@@ -2444,7 +3072,34 @@ const server = createWebServer(tlsPair, (req, res) => {
                             withoutRow: fanStopState(bare, cfg, code, name, String(r.name ?? '')).on,
                         };
                     }
-                    const extras = { ...(change === null ? {} : { change }), ...(stopped === null ? {} : { stopped }) };
+                    // A WATCHED SENSOR WITH NO READING (slice 76): whether this
+                    // one is watched for it and what said so - noReadingState,
+                    // the scan's own answer - its own row's id, what it would
+                    // be with that row gone, the hold as this device's polls
+                    // make it, and how long it has gone without a reading now.
+                    let noReading: Record<string, unknown> | null = null;
+                    if (r.tracked === true) {
+                        const code = String(r.code);
+                        const st = noReadingState(idx, cfg, code, name);
+                        const own = orows.ok
+                            ? orows.rows.find((o) => o.kind === NO_READING_KIND && o.code === r.code) : undefined;
+                        const bare = { ...idx, byCode: new Map(idx.byCode) };
+                        bare.byCode.delete(`${code}|${NO_READING_KIND}`);
+                        const polls = Number(lv_blank_polls ?? 0);
+                        const pollS = Number(poll_interval_s ?? 0);
+                        noReading = {
+                            on: st.on, why: st.why, rowId: own?.id ?? null,
+                            withoutRow: noReadingState(bare, cfg, code, name).on,
+                            holdMin: pollS > 0 ? blankMinutes(holdPolls(CONFIG.noReadingAlertMin, pollS), pollS)
+                                : CONFIG.noReadingAlertMin,
+                            blankMin: polls > 0 && pollS > 0 ? blankMinutes(polls, pollS) : 0,
+                            polls,
+                        };
+                    }
+                    const extras = {
+                        ...(change === null ? {} : { change }), ...(stopped === null ? {} : { stopped }),
+                        ...(noReading === null ? {} : { noReading }),
+                    };
                     const info = resolveRuleInfo(idx, cfg, ek(String(r.kind)), String(r.code), name, String(r.name ?? ''));
                     if (info.source === 'none') return { ...r, ...extras };
                     return {
@@ -2480,6 +3135,7 @@ const server = createWebServer(tlsPair, (req, res) => {
             const restarts = await OPS.deviceRestarts(name, DEVICE_RESTARTS_SHOWN);
             sendJson(res, 200, {
                 ok: true, device: name, entities, ifRuleDefaults, linkDown, restartAlerts, changeAlerts, tempChange, pingLoss,
+                logRate,
                 restarts: restarts.ok ? restarts.rows : null,
                 entitiesCapped: rows.rows.length >= UI_DEVICE_ENTITY_CAP,
                 availability24h: probes > 0
@@ -2492,6 +3148,10 @@ const server = createWebServer(tlsPair, (req, res) => {
                 // figure is computed from the truth rather than a typed
                 // constant that drifts when someone sets POLL_CONCURRENCY.
                 pollSlots: CONFIG.pollConcurrency,
+                // The link-flapping rule's window, so the form that sets its
+                // level can say "drops in the last hour" and mean this
+                // server's hour.
+                linkFlapWindowMin: CONFIG.linkFlapWindowMin,
             });
             return;
         }
@@ -2729,7 +3389,7 @@ const server = createWebServer(tlsPair, (req, res) => {
             const report: Array<Record<string, unknown>> = [];
             const untrackedGone: string[] = [];
             for (const d of found.rows) {
-                const r = probed.find((p) => String(p.host) === d.host);
+                const r = probedFor(probed, d.host, d.snmp_port);
                 if (r === undefined || r.ok !== true) {
                     report.push({
                         name: d.name, ok: false,
@@ -3396,7 +4056,7 @@ const server = createWebServer(tlsPair, (req, res) => {
             const token = crypto.randomBytes(16).toString('base64url');
             probeCache.set(token, {
                 results, port, version, credentialRef,
-                pollIntervalS: Math.max(30, Number(body.pollIntervalS) || 30),
+                pollIntervalS: normalizePollInterval(body.pollIntervalS, 30),
                 expires: Date.now() + PROBE_TTL_MS,
             });
             sweepProbeCache();
@@ -3877,10 +4537,14 @@ const server = createWebServer(tlsPair, (req, res) => {
             await auth.audit(principal, 'device.rename', from, {
                 to, alerts_carried: row.alerts, overrides_carried: row.overrides,
                 windows_carried: row.windows, policies_carried: row.policies, boards_carried: row.boards,
+                rules_carried: row.rules,
             }, inetOrNull(clientIp(req)));
+            // A log rule scoped to this device was carried: the ingest thread
+            // holds its scope by name and is told now, not at its next poll.
+            if (row.rules > 0) eventRulesChanged();
             sendJson(res, 200, {
                 ok: true, name: to, alerts: row.alerts, overrides: row.overrides,
-                windows: row.windows, policies: row.policies, boards: row.boards,
+                windows: row.windows, policies: row.policies, boards: row.boards, rules: row.rules,
             });
             return;
         }
@@ -3992,7 +4656,11 @@ const server = createWebServer(tlsPair, (req, res) => {
                 }
                 const note = typeof body.note === 'string' && body.note.trim() !== ''
                     ? body.note.trim().slice(0, 500) : null;
-                const { days, at, minutes, tz } = rep.req;
+                const { days, at, minutes } = rep.req;
+                // Stored under the DATABASE'S name for the zone: the windows'
+                // own queries read this column into AT TIME ZONE.
+                const tz = await queryZone(res, rep.req.tz);
+                if (tz === null) return;
                 const made = await OPS.createMaintenanceSchedule(scope, target, days, at, minutes, tz, note,
                     principal.kind === 'user' ? principal.username : 'unknown');
                 if (!made.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${made.reason})` }); return; }
@@ -4145,6 +4813,320 @@ const server = createWebServer(tlsPair, (req, res) => {
             await auth.audit(principal, 'alert.unpolicy', `${row.scope}:${row.target}`,
                 { note: row.note }, inetOrNull(clientIp(req)));
             sendJson(res, 200, { ok: true, detail: 'policy dropped - anything it was withholding is delivered on the next pass' });
+            return;
+        }
+        // --- who is told (SLICE-NOTIFY-ROUTING-PLAN.md, step 3) --------------
+        //
+        // WHO lives here: everyone's list and the routes. HOW a message
+        // leaves the box - the relay, its login, From, the ntfy server and
+        // token, the syslog target - is the environment's, shown read-only
+        // and never with a secret in it (ruling 1). Admin throughout
+        // (ruling 10): the lists are people's addresses.
+        if (path === '/api/notify' && method === 'GET') {
+            if (!enforce(res, principal, 'notify.read')) return;
+            routingRead = null;                 // the page asked: read it fresh
+            const routing = await currentRouting();
+            const rows = await OPS.notifyRoutes('interactive');
+            if (!rows.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${rows.reason})` }); return; }
+            const cfg = channelConfig(routing);
+            const state = (ch: string): string => (cfg.enabled.includes(ch) ? 'on' : cfg.incomplete[ch] !== undefined ? 'half' : 'off');
+            const counts = await OPS.notifyRouteMembers();
+            const members = new Map((counts.ok ? counts.rows : []).map((c) => [c.id, c.n]));
+            const routes = rows.rows.map((r) => ({
+                id: r.id, name: r.name, scope: r.scope, target: r.target, emails: r.emails, ntfyTopic: r.ntfy_topic,
+                mode: r.mode, minSeverity: r.min_severity, enabled: r.enabled, note: r.note,
+                updatedBy: r.updated_by, updatedTs: r.updated_ts,
+                // A group that names nothing NOW - its devices were moved or
+                // removed since the route was made - tells nobody. Null when
+                // the count could not be read: unknown, not none.
+                members: counts.ok ? members.get(r.id) ?? 0 : null,
+            }));
+            sendJson(res, 200, {
+                ok: true,
+                // HOW, from the environment: what is set, never a secret.
+                channels: {
+                    email: {
+                        state: state('email'), missing: cfg.incomplete.email ?? [],
+                        relay: CONFIG.alertSmtpHost.trim() === '' ? null : `${CONFIG.alertSmtpHost.trim()}:${CONFIG.alertSmtpPort}`,
+                        mode: CONFIG.alertSmtpMode, from: CONFIG.alertSmtpFrom.trim() || null,
+                        login: CONFIG.alertSmtpUser.trim() !== '',
+                    },
+                    ntfy: {
+                        state: state('ntfy'), missing: cfg.incomplete.ntfy ?? [],
+                        server: CONFIG.alertNtfyServer.trim() || null, token: CONFIG.alertNtfyToken !== '',
+                    },
+                    syslog: {
+                        state: state('syslog'),
+                        target: CONFIG.alertSyslogHost.trim() === '' ? null : `${CONFIG.alertSyslogHost.trim()}:${CONFIG.alertSyslogPort}`,
+                    },
+                },
+                everyone: { emails: routing.everyone.emails, ntfyTopic: routing.everyone.ntfyTopic, from: routing.from },
+                routes,
+                maxAddresses: MAX_ADDRESSES,
+                // The daily summary: its setting and its record. A refused
+                // read leaves the block saying so, never the page.
+                summary: await readSummary().then((s) => ('refused' in s ? { refused: s.refused } : summaryForPage(s))),
+            });
+            return;
+        }
+        // --- the daily summary (alerts/daily-summary.ts) ----------------------------
+        //
+        // Its own list, its time and the zone that time is in. Admin, as the
+        // routes are: the list is people's addresses.
+        if (path === '/api/notify/summary' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            let body: Record<string, unknown>;
+            try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, detail: (err as Error).message }); return; }
+            const v = checkSummarySettings({ enabled: body.enabled, at: body.at, tz: body.tz, emails: body.emails });
+            if (!v.ok) { sendJson(res, 400, { ok: false, detail: v.problems.join('; ') }); return; }
+            const s = v.settings;
+            // Kept as the browser named it (the page compares it with its
+            // own), and refused here if the database has no name for it at
+            // all - saved, such a summary would never send.
+            if (await queryZone(res, s.tz) === null) return;
+            if (s.enabled && !mailRelaySet()) {
+                sendJson(res, 409, { ok: false, detail: 'there is no mail relay to send it by - set ALERT_SMTP_HOST and ALERT_SMTP_FROM in the environment first' });
+                return;
+            }
+            const by = principal.kind === 'user' ? principal.username : 'unknown';
+            const w = await OPS.setDailySummary(s.enabled, s.atMinute, s.tz, s.emails, by);
+            if (!w.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${w.reason})` }); return; }
+            await auth.audit(principal, 'notify.summary', 'daily summary',
+                { enabled: s.enabled, at: atText(s.atMinute), tz: s.tz, emails: s.emails }, inetOrNull(clientIp(req)));
+            const row = await readSummary();
+            sendJson(res, 200, {
+                ok: true,
+                detail: 'refused' in row ? 'saved' : `saved - ${summaryState(row.settings, row.record, Date.now(), mailRelaySet())}`,
+                ...('refused' in row ? {} : { summary: summaryForPage(row) }),
+            });
+            return;
+        }
+        // WHAT "SEND ONE NOW" WOULD SEND, made and shown, not sent: the last
+        // 24 hours, marked as sent by hand. The two buttons sit side by side,
+        // and on the lab the first showed the next daily one - a minute's
+        // worth, at the time - beside a button that sends a day's.
+        if (path === '/api/notify/summary/preview' && method === 'GET') {
+            if (!enforce(res, principal, 'notify.read')) return;
+            const row = await readSummary();
+            if ('refused' in row) { sendJson(res, 503, { ok: false, detail: `store refused (${row.refused})` }); return; }
+            const made = await makeSummary(row, true, Date.now());
+            if (!made.ok) { sendJson(res, 503, { ok: false, detail: made.detail }); return; }
+            sendJson(res, 200, {
+                ok: true, subject: made.subject, body: made.body, addresses: row.settings.emails.length,
+                from: new Date(made.period.fromMs), to: new Date(made.period.toMs),
+            });
+            return;
+        }
+        // ONE SENT NOW, to its list: the last 24 hours, marked as sent by
+        // hand. The daily one's record is not touched - it still goes at its
+        // time and covers from the last daily one.
+        if (path === '/api/notify/summary/send' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            const row = await readSummary();
+            if ('refused' in row) { sendJson(res, 503, { ok: false, detail: `store refused (${row.refused})` }); return; }
+            if (row.settings.emails.length === 0) { sendJson(res, 409, { ok: false, detail: 'its list is empty - save an address first' }); return; }
+            if (!mailRelaySet()) { sendJson(res, 409, { ok: false, detail: 'there is no mail relay to send it by (ALERT_SMTP_HOST and ALERT_SMTP_FROM)' }); return; }
+            const made = await makeSummary(row, true, Date.now());
+            if (!made.ok) { sendJson(res, 503, { ok: false, detail: made.detail }); return; }
+            const sent = await sendSummaryMail(made.subject, made.body, row.settings.emails);
+            await auth.audit(principal, 'notify.summary.send', 'daily summary',
+                { ok: sent.ok, addresses: row.settings.emails.length }, inetOrNull(clientIp(req)));
+            const n = row.settings.emails.length;
+            sendJson(res, 200, {
+                ok: sent.ok,
+                detail: sent.ok ? `sent to ${n} address${n === 1 ? '' : 'es'} - check that it arrived` : `failed: ${sent.detail}`,
+            });
+            return;
+        }
+        if (path === '/api/notify/everyone' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            let body: Record<string, unknown>;
+            try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, detail: (err as Error).message }); return; }
+            const now = await loadRouting('interactive');
+            const stored = await OPS.notifyEveryone('interactive');
+            if (!stored.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${stored.reason})` }); return; }
+            // The half the environment sets is the environment's: no variable
+            // changes meaning, and a list saved here that the server never
+            // reads would be a setting that does nothing. Each half is kept as
+            // it is unless it was sent AND is the page's to set.
+            let emails = [...(stored.rows[0]?.emails ?? [])];
+            let topic = stored.rows[0]?.ntfy_topic ?? null;
+            const problems: string[] = [];
+            if (body.emails !== undefined) {
+                if (now.from.emails === 'environment') problems.push('everyone\'s addresses are set in the environment (ALERT_SMTP_TO) - change them there, or unset it to keep them here');
+                else {
+                    const list = parseEmailList(typeof body.emails === 'string' || Array.isArray(body.emails) ? body.emails as string | string[] : '');
+                    problems.push(...list.problems);
+                    emails = list.emails;
+                }
+            }
+            if (body.ntfyTopic !== undefined) {
+                if (now.from.topic === 'environment') problems.push('everyone\'s topic is set in the environment (ALERT_NTFY_TOPIC) - change it there, or unset it to keep it here');
+                else {
+                    const t = typeof body.ntfyTopic === 'string' ? body.ntfyTopic.trim() : '';
+                    const why = t === '' ? null : topicProblem(t);
+                    if (why !== null) problems.push(why);
+                    topic = t === '' ? null : t;
+                }
+            }
+            if (problems.length > 0) { sendJson(res, 400, { ok: false, detail: problems.join('; ') }); return; }
+            const by = principal.kind === 'user' ? principal.username : 'unknown';
+            const w = await OPS.setNotifyEveryone(emails, topic, by);
+            if (!w.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${w.reason})` }); return; }
+            routingRead = null;
+            await auth.audit(principal, 'notify.everyone', 'everyone', { emails, ntfyTopic: topic !== null }, inetOrNull(clientIp(req)));
+            sendJson(res, 200, {
+                ok: true,
+                detail: emails.length === 0 && topic === null ? 'everyone\'s list is empty - only routes are told'
+                    : `everyone is ${[emails.length > 0 ? `${emails.length} address${emails.length === 1 ? '' : 'es'}` : '', topic !== null ? 'a topic' : ''].filter(Boolean).join(' and ')} - from the next notification`,
+            });
+            return;
+        }
+        if (path === '/api/notify/routes' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            let body: Record<string, unknown>;
+            try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, detail: (err as Error).message }); return; }
+            const str = (v: unknown): string => (typeof v === 'string' ? v : '');
+            const id = body.id === undefined || body.id === null || body.id === '' ? null : String(body.id);
+            if (id !== null && !/^[0-9]{1,19}$/.test(id)) { sendJson(res, 400, { ok: false, detail: 'id must be a positive integer' }); return; }
+            const v = checkRoute({
+                name: str(body.name), scope: str(body.scope), target: str(body.target),
+                emails: typeof body.emails === 'string' || Array.isArray(body.emails) ? body.emails as string | string[] : '',
+                ntfyTopic: str(body.ntfyTopic), mode: body.mode == null ? null : str(body.mode),
+                minSeverity: body.minSeverity == null ? null : str(body.minSeverity),
+            });
+            if (!v.ok) { sendJson(res, 400, { ok: false, detail: v.problems.join('; ') }); return; }
+            const rt = v.route;
+            // A GROUP THAT NAMES NOTHING IS A TYPO (as a log rule's scope is,
+            // slice 70): "Branch 2" for a location stored as "Branch2" would
+            // tell nobody, for ever, and look right in the list.
+            const m = await OPS.notifyScopeMembers(rt.scope, rt.target);
+            if (!m.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${m.reason})` }); return; }
+            if ((m.rows[0]?.n ?? 0) === 0) {
+                sendJson(res, 404, {
+                    ok: false,
+                    detail: rt.scope === 'outside' ? 'there are no outside service checks for this route to speak for'
+                        : `no device has the ${rt.scope} ${JSON.stringify(rt.target)} - a route for a group that names nothing would tell nobody`,
+                });
+                return;
+            }
+            const note = str(body.note).trim() === '' ? null : str(body.note).trim().slice(0, 500);
+            const by = principal.kind === 'user' ? principal.username : 'unknown';
+            const w = await OPS.saveNotifyRoute(id, rt.name, rt.scope, rt.target, rt.emails, rt.ntfyTopic, rt.mode, rt.minSeverity, note, by);
+            if (!w.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${w.reason})` }); return; }
+            if (w.rows.length === 0) {
+                // No row: the name is another route's, or the id names none.
+                sendJson(res, 409, { ok: false, detail: `a route named "${rt.name}" already exists${id === null ? '' : ', or this one is gone'} - choose another name` });
+                return;
+            }
+            routingRead = null;
+            await auth.audit(principal, id === null ? 'notify.route.add' : 'notify.route.set', rt.name, {
+                scope: rt.scope, target: rt.target, emails: rt.emails, ntfyTopic: rt.ntfyTopic !== null,
+                mode: rt.mode, minSeverity: rt.minSeverity,
+            }, inetOrNull(clientIp(req)));
+            sendJson(res, 200, {
+                ok: true, id: w.rows[0]?.id,
+                detail: `${rt.name}: ${rt.scope === 'outside' ? 'outside services' : `${rt.scope} ${rt.target}`} is told `
+                    + `${rt.mode === 'instead' ? 'instead of' : 'as well as'} everyone${rt.minSeverity === 'crit' ? ', crit only' : ''} - from the next notification`,
+            });
+            return;
+        }
+        if (path === '/api/notify/routes/enable' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            let body: Record<string, unknown>;
+            try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, detail: (err as Error).message }); return; }
+            const id = String(body.id ?? '');
+            if (!/^[0-9]{1,19}$/.test(id) || typeof body.enabled !== 'boolean') {
+                sendJson(res, 400, { ok: false, detail: 'id must be a positive integer and enabled true or false' }); return;
+            }
+            const w = await OPS.setNotifyRouteEnabled(id, body.enabled, principal.kind === 'user' ? principal.username : 'unknown');
+            if (!w.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${w.reason})` }); return; }
+            const name = w.rows[0]?.name;
+            if (name === undefined) { sendJson(res, 404, { ok: false, detail: 'no such route' }); return; }
+            routingRead = null;
+            await auth.audit(principal, body.enabled ? 'notify.route.on' : 'notify.route.off', name, {}, inetOrNull(clientIp(req)));
+            sendJson(res, 200, { ok: true, detail: `${name} is ${body.enabled ? 'on' : 'off - its group goes to everyone again'}` });
+            return;
+        }
+        if (path === '/api/notify/routes/delete' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            let body: Record<string, unknown>;
+            try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, detail: (err as Error).message }); return; }
+            const id = String(body.id ?? '');
+            if (!/^[0-9]{1,19}$/.test(id)) { sendJson(res, 400, { ok: false, detail: 'id must be a positive integer' }); return; }
+            const gone = await OPS.deleteNotifyRoute(id);
+            if (!gone.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${gone.reason})` }); return; }
+            const row = gone.rows[0];
+            if (row === undefined) { sendJson(res, 404, { ok: false, detail: 'no such route' }); return; }
+            routingRead = null;
+            await auth.audit(principal, 'notify.route.remove', row.name,
+                { scope: row.scope, target: row.target, emails: row.emails, ntfyTopic: row.ntfy_topic !== null }, inetOrNull(clientIp(req)));
+            sendJson(res, 200, { ok: true, detail: `${row.name} removed - its group goes to everyone again` });
+            return;
+        }
+        // A TEST MESSAGE to one destination, sent now (ruling 9): everyone's
+        // on one channel, or one route's. It owes nothing and is logged
+        // against no alert; the audit says who sent it and whether it left.
+        if (path === '/api/notify/test' && method === 'POST') {
+            if (!enforce(res, principal, 'notify.write')) return;
+            let body: Record<string, unknown>;
+            try { body = await readJsonBody(req); } catch (err) { sendJson(res, 400, { ok: false, detail: (err as Error).message }); return; }
+            const routing = await loadRouting('interactive');
+            let dest: Parameters<typeof sendTest>[0] | null = null;
+            let name = '';
+            if (body.channel === 'syslog') { dest = { syslog: true }; name = 'the syslog forward'; }
+            else if (body.channel === 'email') { dest = { emails: routing.everyone.emails }; name = 'everyone, by email'; }
+            else if (body.channel === 'ntfy') { dest = { topic: routing.everyone.ntfyTopic }; name = 'everyone, by ntfy'; }
+            else if (/^[0-9]{1,19}$/.test(String(body.route ?? ''))) {
+                const r = routing.routes.find((x) => x.id === String(body.route));
+                if (r === undefined) { sendJson(res, 404, { ok: false, detail: 'no such route' }); return; }
+                dest = { emails: r.emails, topic: r.ntfyTopic };
+                name = `the route ${r.name}`;
+            }
+            if (dest === null) { sendJson(res, 400, { ok: false, detail: 'name a channel (email, ntfy or syslog) or a route' }); return; }
+            const results = await sendTest(dest, name);
+            if (results.length === 0) {
+                sendJson(res, 409, { ok: false, detail: `${name} has nobody to send to yet - give it an address or a topic first` });
+                return;
+            }
+            await auth.audit(principal, 'notify.test', name,
+                { results: results.map((r) => ({ channel: r.channel, ok: r.ok })) }, inetOrNull(clientIp(req)));
+            const failed = results.filter((r) => !r.ok);
+            sendJson(res, 200, {
+                ok: failed.length === 0, results,
+                // The channel tests name their channel already ("everyone,
+                // by email"); a route's says which of its two it went by.
+                detail: failed.length === 0
+                    ? `sent to ${name}${body.channel === undefined ? ` by ${results.map((r) => r.channel).join(' and ')}` : ''} - check that it arrived`
+                    : `${failed.map((r) => `${r.channel} failed: ${r.detail}`).join('; ')}`,
+            });
+            return;
+        }
+        // WHO IS TOLD ABOUT a device, exactly: its groups now, the routes
+        // that take it and the addresses and topics that follow - at warn
+        // and at crit, since a route may hear crit only. The dispatch's own
+        // function answers (alerts/notify.ts whoIsTold), so the page cannot
+        // say one thing and the send do another.
+        if (path === '/api/notify/who' && method === 'GET') {
+            if (!enforce(res, principal, 'notify.read')) return;
+            const device = (url.searchParams.get('device') ?? '').trim();
+            if (device === '') { sendJson(res, 400, { ok: false, detail: 'device is required' }); return; }
+            const known = await OPS.eventScopeMembers('device', device);
+            if (!known.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${known.reason})` }); return; }
+            if ((known.rows[0]?.n ?? 0) === 0) { sendJson(res, 404, { ok: false, detail: `no device named ${JSON.stringify(device)}` }); return; }
+            const routing = await loadRouting('interactive');
+            const told: Record<string, unknown> = {};
+            let groups: Array<{ scope: string; target: string }> = [];
+            for (const sev of ['warn', 'crit'] as const) {
+                const w = await whoIsTold('interactive', routing, { host: device, kind: 'device-down', alertKey: `device:${device}` }, [sev]);
+                if ('refused' in w) { sendJson(res, 503, { ok: false, detail: `store refused (${w.refused})` }); return; }
+                groups = w.groups;
+                told[sev] = {
+                    everyone: w.recipients.everyone, routes: w.recipients.routes, emails: w.recipients.emails,
+                    topics: w.recipients.topics.map((t) => t.topic),
+                };
+            }
+            sendJson(res, 200, { ok: true, device, groups, told });
             return;
         }
         // --- transient flag (slice 25, quiet 2) ------------------------------
@@ -4372,14 +5354,20 @@ const server = createWebServer(tlsPair, (req, res) => {
             const added: string[] = [];
             const skipped: Array<{ host: string; why: string }> = [];
             for (const r of rows) {
-                const host = str((r as Record<string, unknown>).host);
-                const name = str((r as Record<string, unknown>).name) ?? host;
+                // An entry that is not an object at all (null, a number) is
+                // skipped like one with no host: it used to throw out of the
+                // loop, after the entries before it had been added.
+                const entry = r !== null && typeof r === 'object' ? r as Record<string, unknown> : {};
+                const host = str(entry.host);
+                const name = str(entry.name) ?? host;
                 if (host === null || name === null) { skipped.push({ host: String(host), why: 'host is required' }); continue; }
                 // The inet cast refuses a hostname, and saying so beats a
                 // store error the operator has to decode. Resolution is not
                 // done here on purpose: a name that resolves differently
                 // later would silently start watching a different machine.
-                if (!/^[0-9.]+$|^[0-9a-fA-F:]+$/.test(host)) {
+                // An ADDRESS, by the parser and not by its alphabet: `1.2.3.999`
+                // is digits and dots, and the insert refused it as an error.
+                if (isIP(host) === 0) {
                     skipped.push({ host, why: 'must be an IP address - a hostname could resolve elsewhere later' });
                     continue;
                 }
@@ -4501,6 +5489,46 @@ const server = createWebServer(tlsPair, (req, res) => {
             sendJson(res, 200, { ok: true, name, notes: raw === '' ? null : raw });
             return;
         }
+        // A MODEL AND A SERIAL, TYPED (slice 78): for the devices whose agent
+        // names neither - on the author's network most of them. The notes'
+        // right, for the notes' reason: it is the same kind of statement
+        // about the device. A typed value wins on every page and is marked
+        // as typed; blank puts the agent's value back. Refused, never cut
+        // (reports/hardware.ts cleanTyped). TYPING IS NOT A CHANGE OF THE
+        // DEVICE: no change row and no alert - the audit row is the record,
+        // with what stood before and what stands now. Both fields are
+        // required in the body: a form that sends one would blank the other.
+        if (path === '/api/device/hardware' && method === 'POST') {
+            if (!enforce(res, principal, 'device.group')) return;
+            let body: Record<string, unknown>;
+            try {
+                body = await readJsonBody(req);
+            } catch (err) {
+                sendJson(res, 400, { ok: false, detail: (err as Error).message });
+                return;
+            }
+            const name = typeof body.name === 'string' ? body.name : '';
+            if (name === '') { sendJson(res, 400, { ok: false, detail: 'name is required' }); return; }
+            if (!('model' in body) || !('serial' in body)) {
+                sendJson(res, 400, { ok: false, detail: 'model and serial are both required - null or "" for none' });
+                return;
+            }
+            const model = cleanTyped(body.model, 'model');
+            if (!model.ok) { sendJson(res, 400, { ok: false, detail: model.detail }); return; }
+            const serial = cleanTyped(body.serial, 'serial');
+            if (!serial.ok) { sendJson(res, 400, { ok: false, detail: serial.detail }); return; }
+            const r = await OPS.setDeviceHardware(name, model.value, serial.value);
+            if (!r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
+            const row = r.rows[0];
+            if (row === undefined) { sendJson(res, 404, { ok: false, detail: 'no such device' }); return; }
+            const moved: Record<string, unknown> = {};
+            if (row.model_was !== row.model_typed) moved.model = { from: row.model_was, to: row.model_typed };
+            if (row.serial_was !== row.serial_typed) moved.serial = { from: row.serial_was, to: row.serial_typed };
+            const changed = Object.keys(moved).length > 0;
+            if (changed) await auth.audit(principal, 'device.hardware', name, moved, inetOrNull(clientIp(req)));
+            sendJson(res, 200, { ok: true, name, model: row.model_typed, serial: row.serial_typed, changed });
+            return;
+        }
         // THE INVENTORY EXPORT: RSCanvas feeding CrossCanvas.
         //
         // RSCanvas builds no layout engine. CrossCanvas's inventory import
@@ -4580,7 +5608,7 @@ const server = createWebServer(tlsPair, (req, res) => {
             const slug = useValues === null ? 'all'
                 : useValues.join('-').replace(/[^A-Za-z0-9]+/g, '-').slice(0, 40);
             res.writeHead(200, {
-                'content-type': 'text/csv; charset=utf-8',
+                'content-type': 'text/csv; charset=utf-8', 'x-content-type-options': 'nosniff',
                 'content-disposition':
                     `attachment; filename="rscanvas-${useAxis}-${slug}-${stamp}.csv"`,
                 'cache-control': 'no-store',
@@ -5255,9 +6283,18 @@ const server = createWebServer(tlsPair, (req, res) => {
                 return;
             }
             const secret = mintSecret();
-            const r = await OPS.mintToken(
-                boardTokens[1] as string, hashToken(secret), label,
-                principal.kind === 'user' ? principal.id : null);
+            // A board that does not exist is a 404, not the foreign key's
+            // error: the id is digits, and nothing checked there was a board.
+            let r: Awaited<ReturnType<typeof OPS.mintToken>>;
+            try {
+                r = await OPS.mintToken(
+                    boardTokens[1] as string, hashToken(secret), label,
+                    principal.kind === 'user' ? principal.id : null);
+            } catch (err) {
+                if ((err as { code?: string }).code !== '23503') throw err;
+                sendJson(res, 404, { ok: false, detail: 'no such board' });
+                return;
+            }
             if (!r.ok) { sendJson(res, 503, { ok: false, detail: `store refused (${r.reason})` }); return; }
             await auth.audit(principal, 'token.mint', label,
                 { boardId: boardTokens[1], tokenId: r.rows[0]?.id }, inetOrNull(clientIp(req)));
@@ -5450,6 +6487,10 @@ const server = createWebServer(tlsPair, (req, res) => {
     };
 
     route().catch((err) => {
+        // The request's own fault, where the database says so (an id past
+        // what any id can be): answered as that, and not logged as ours.
+        const fault = clientFault(err);
+        if (fault !== null && !res.headersSent) { sendJson(res, fault.status, { ok: false, detail: fault.detail }); return; }
         // Fail loud, but not into a hung socket.
         log('unhandled route error:', err);
         if (!res.headersSent) sendJson(res, 500, { ok: false, detail: 'internal error' });
@@ -5530,7 +6571,11 @@ const onListening = (): void => {
     // choice and says so once; half-configured is a TYPO and shouts, because
     // otherwise it is invisible - the channel is silently off, alerts settle
     // as delivered since nothing owed them, and nobody is ever told.
-    const channels = channelConfig();
+    // Judged with the page's lists and routes too (alerts/notify.ts): a
+    // relay with no ALERT_SMTP_TO is whole when the page names somebody. A
+    // database that cannot be asked yet is judged on the environment alone.
+    void (async (): Promise<void> => {
+    const channels = channelConfig(await currentRouting());
     for (const [ch, missing] of Object.entries(channels.incomplete)) {
         log(`WARNING notification channel "${ch}" is HALF-CONFIGURED: `
             + `${missing.join(' and ')} not set.`);
@@ -5545,6 +6590,7 @@ const onListening = (): void => {
     } else {
         log(`notification channels: ${channels.enabled.join(', ')}`);
     }
+    })();
     if (CONFIG.alertSmtpModeUnknown !== null) {
         log(`WARNING ALERT_SMTP_MODE=${JSON.stringify(CONFIG.alertSmtpModeUnknown)} is not tls, starttls or none -`);
         log('        email uses starttls (upgrade or fail, never plaintext). Set it to one of the three.');
@@ -5628,6 +6674,12 @@ setInterval(() => {
         if (through !== null) warmDashboards(Math.floor(new Date(through).getTime() / 3600_000) * 3600_000);
     }).catch(() => { /* the next minute tries again */ });
 }, 60_000).unref();
+
+// The daily summary's clock (alerts/daily-summary.ts): a look every twenty seconds,
+// and one soon after the start so a summary that came due while the service
+// was down goes without waiting for the next look.
+setInterval(() => { void summaryTick(); }, SUMMARY_TICK_MS).unref();
+setTimeout(() => { void summaryTick(); }, 5_000).unref();
 
 // First-run bootstrap, then a session prune on a slow timer. Expired sessions
 // are already rejected on validation, so this is housekeeping rather than a

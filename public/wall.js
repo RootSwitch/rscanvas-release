@@ -209,7 +209,7 @@ let allClear = null;
 import {
     PREF_SPEC, clampNum, fmtAge, chooseLayout, tileLineCount, visibleFields, shownFields, alertLine, statusLine,
     fmtWallBps, fmtWallMbps, shortHardware, TEXT_CAP, TEXT_FIELDS,
-    pickFcols, fitAxis, themeRoster, shuffled, nextShift,
+    pickFcols, fitAxis, themeRoster, shuffled, nextShift, tileState, plainlyUp,
 } from './wall-logic.js';
 
 const prefs = {};
@@ -397,42 +397,18 @@ function fmtDur(s) {
 
 /** One state class per tile - the SAME vocabulary as the drawn wall, decided
  *  by the same rules, so red means red on both. */
+// The ladder itself is wall-logic.js's tileState, and the `only=problems`
+// filter its plainlyUp: one copy, held by tools/test-wall-logic.ts. There
+// were two here, and a drawn board's had no rung for a device that has not
+// answered yet - it was painted green.
 function stateClasses(el, s) {
-    const status = s.status ?? null;
-    if (status === null) el.classList.add('unknown');
-    // A forced device awaiting first contact must not wear green: 'pending'
-    // is "no verdict yet", which is the unknown rendering, not the up one.
-    else if (status === 'pending') el.classList.add('unknown');
-    else if (status === 'down') el.classList.add(s.transient ? 'off' : 'down');
-    else if (Number(s.alerts) > 0) el.classList.add('warn');
-    else el.classList.add('up');
+    el.classList.add(tileState(s));
+    // Stale is applied ON TOP of the state rather than instead of it: "it
+    // was up when we last heard" is a different claim from "it is up". A
+    // window is RENDERED, never hidden (slice 22): the page is withheld,
+    // the truth is not.
     if (s.stale) el.classList.add('stale');
     if (s.maintenance) el.classList.add('maint');
-}
-
-/**
- * The `only=problems` filter's ONE question, and it is deliberately the
- * narrow one: is this device DEFINITELY fine?
- *
- * NOT "is this a problem". Deciding what counts as a problem would be a
- * second classification standing beside stateClasses, and the two would
- * drift the first time a state was added to one of them - the same drift
- * ALERT_IN_MAINTENANCE and deviceStatusSql exist to prevent on the server.
- * So this asks for the `up` branch of that same ladder and nothing else.
- *
- * Everything the ladder is unsure or unhappy about therefore SURVIVES the
- * filter: unknown, down, off, warn, and also stale and maintenance, which
- * are modifiers rather than states and are kept because an operator who
- * hides the healthy is asking to see what is not. Hiding errs toward
- * showing, which is the only safe direction on a screen nobody is watching.
- */
-function plainlyUp(s) {
-    const status = s.status ?? null;
-    return status !== null
-        && status !== 'down'
-        && !(Number(s.alerts) > 0)
-        && !s.stale
-        && !s.maintenance;
 }
 
 /** The counts footer - the all-green line that lets somebody close the tab.
@@ -1009,21 +985,13 @@ function render(board) {
         // has one answer. Order matters: stale is applied ON TOP of status
         // rather than instead of it, because "it was up when we last heard"
         // is a different claim from "it is up".
-        const status = s.status ?? null;
+        //
         // Slice 25: down + transient renders OFF - dim, deliberate, counted
         // apart. A parlor of powered-down stations at 02:00 is a quiet grid,
         // and one RED machine on it still means exactly what red means
-        // everywhere else. The projection sends the flag only when true.
-        if (status === null) el.classList.add('unknown');
-        else if (status === 'down') el.classList.add(s.transient ? 'off' : 'down');
-        else if (Number(s.alerts) > 0) el.classList.add('warn');
-        else el.classList.add('up');
-        if (s.stale) el.classList.add('stale');
-        // Slice 22: a window is RENDERED, never hidden. The dashed border
-        // and the corner tag make a wall in maintenance distinguishable
-        // from a quiet wall at a glance - which is the whole design: the
-        // page is withheld, the truth is not.
-        if (s.maintenance) el.classList.add('maint');
+        // everywhere else. Slice 22: the dashed border and corner tag make a
+        // wall in maintenance distinguishable from a quiet wall at a glance.
+        stateClasses(el, s);
 
         el.style.left = `${pad + (clamp(Number(s.x) || 0, loX, hiX) - minX) * scale}px`;
         el.style.top = `${pad + (clamp(Number(s.y) || 0, loY, hiY) - minY) * scale}px`;
@@ -1045,7 +1013,7 @@ function render(board) {
         // The same words as a grid tile (2026-10-31): the worst alert named,
         // or for a device that is not up and has nothing else open, how long.
         const alert = alertLine(s);
-        const said = status === null ? null : statusLine(s);
+        const said = (s.status ?? null) === null ? null : statusLine(s);
         if (alert !== null || said !== null) {
             const c = document.createElement('span');
             c.className = alert !== null ? `count sev-${alert.sev}` : 'count';

@@ -1,0 +1,25 @@
+-- Slice 72 (2026-11-11): when a port last changed, kept for the page.
+-- SLICE-LINK-BOUNCE-PLAN.md, step 2: the record is shown.
+--
+-- Slice 71 stored ifLastChange as the agent gives it (entities.lc_ticks):
+-- hundredths of a second on the agent's own clock, which says nothing to a
+-- reader until it is set against the agent's sysUpTime. entities.lc_ts is
+-- that sum, done ONCE - at the poll that stored the value, when the agent's
+-- clock has drifted least from the change - and kept: the moment the port
+-- last changed state by the agent's account, on this box's clock.
+--
+-- NULL is not "stable". It is one of:
+--   lc_ticks NULL   never read, or the agent does not answer the column;
+--   lc_ticks 0      IF-MIB's own meaning - no change since the agent
+--                   started; there is no time to give;
+--   lc_ticks > 0    a value that cannot be read as a time (ahead of the
+--                   agent's uptime: a wrap, or another clock), or one stored
+--                   before this column existed and not yet read again.
+-- src/collector/linkchange.ts decides, and its linkView() turns the three
+-- into what the interface table says.
+--
+-- Written by the statement that stores lc_ticks, so it costs no write of
+-- its own: nothing is written on a poll where the value did not move. A row
+-- from before this slice takes its time at its next quiet poll, once.
+
+ALTER TABLE entities ADD COLUMN IF NOT EXISTS lc_ts timestamptz;

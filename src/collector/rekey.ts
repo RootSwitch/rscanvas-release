@@ -103,6 +103,26 @@ const ms = (v: Date | string | null | undefined): number =>
     v === null || v === undefined ? 0 : new Date(v).getTime();
 
 /**
+ * What the collector's log says of one park, or null for nothing.
+ *
+ * A park has two meanings and the log used to give both the same words
+ * (found in production, 2026-11-19: a restart re-dealt five bridges in a
+ * cycle, and each was first reported as "its adapter is no longer there"
+ * and then, a line later, moved to its new number with its history).
+ *   - The row is ALSO in `moves`: it was parked only so the cycle could
+ *     turn without tripping the unique index, and its own move follows.
+ *     That move's line says where it went; a line here would be a second
+ *     line about one event, and the old one was false.
+ *   - The row is in no move: another interface took its number and its own
+ *     was not matched at a new one - gone, or one of twins the planner
+ *     refuses to tell apart. It stays parked, and that is worth a line.
+ */
+export function parkLine(plan: RekeyPlan, park: RekeyPlan['parks'][number]): string | null {
+    if (plan.moves.some((m) => m.id === park.id)) return null;
+    return `${park.name}: ifIndex ${park.fromIdx} freed - that number is another interface's now, and this row's own was not found at a new one (renaming the row to the new arrival would splice two histories)`;
+}
+
+/**
  * Decide, for the indexes this poll reported, which are re-keyed entities and
  * which are genuinely new.
  *

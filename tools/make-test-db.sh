@@ -49,6 +49,22 @@ case "$TEST_DB" in
         ;;
 esac
 
+# AND IT MUST BE NOMINATED, not merely unlisted (2026-11-11). A rebuild now
+# empties the database's whole schema (below), so "not one of three names" is
+# too wide a door: the name must be one src/safety.ts would let a destructive
+# tool run against - rscanvas_test, a sibling of it, or the one
+# DESTRUCTIVE_TEST_DB names.
+case "$TEST_DB" in
+    rscanvas_test*) ;;
+    *)
+        if [ "$TEST_DB" != "${DESTRUCTIVE_TEST_DB:-}" ]; then
+            echo "refusing: $TEST_DB is not nominated as disposable" >&2
+            echo "use rscanvas_test (or rscanvas_test<something>), or name it in DESTRUCTIVE_TEST_DB" >&2
+            exit 1
+        fi
+        ;;
+esac
+
 as_super() { sudo -n -u postgres psql -v ON_ERROR_STOP=1 "$@"; }
 as_app()   { PGPASSWORD="$PGPASS_APP" psql -v ON_ERROR_STOP=1 -U "$PGUSER_APP" -h "$PGHOST" -d "$TEST_DB" "$@"; }
 
@@ -59,7 +75,16 @@ if [ -z "$(as_super -tAc "SELECT 1 FROM pg_database WHERE datname = '$TEST_DB'")
     as_super -c "CREATE DATABASE $TEST_DB OWNER $PGUSER_APP"
     echo "  created database"
 else
-    echo "  database already exists (its tables are about to be rebuilt)"
+    # START FROM NOTHING (2026-11-11). The base file below drops only the
+    # tables it creates, CASCADE - which took the foreign keys off every table
+    # a later slice added and left those tables standing, rows and all, behind
+    # CREATE TABLE IF NOT EXISTS. A second build of the same database was
+    # therefore the WRONG SHAPE: no cascade from a device to its restarts, its
+    # changes or its link record, and the last run's alerts still in it. The
+    # scratch tests said so with 22 failures that were none of them real. An
+    # empty schema is the only rebuild that is the same as a first build.
+    as_super -d "$TEST_DB" -q -c "DROP SCHEMA public CASCADE" -c "CREATE SCHEMA public AUTHORIZATION $PGUSER_APP"
+    echo "  database already exists: its schema was emptied, and everything is rebuilt"
 fi
 
 # pg_trgm needs superuser to install the first time; the schema file's

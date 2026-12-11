@@ -70,9 +70,23 @@ export const IDENT_OIDS = {
     apcUpsSku: ENT('318.1.1.1.1.2.5.0'),
     apcPduModel: ENT('318.1.1.12.1.5.0'),
     unifiModel: ENT('41112.1.6.3.3.0'),
-    qnapModel: ENT('2076.81.1.1.0'),
+    // Aricent's ISS, under QNAP's QSW switches: the stack's switch name is
+    // the model (a QSW name, "QSW-M408-4C"), and two scalars on is its
+    // firmware version ("6.7.2") - the STACK's, which the maker's firmware update did not move
+    // (summarizeOS).
+    qnapModel: ENT('2076.81.1.1.0'),                 // issSwitchName
+    issFirmware: ENT('2076.81.1.3.0'),               // issFirmwareVersion
     entPhysicalModelName: '1.3.6.1.2.1.47.1.1.1.1.13',
     entPhysicalName: '1.3.6.1.2.1.47.1.1.1.1.7',
+    // THE SERIAL NUMBER (2026-11-22, slice 78), each at the OID one of the
+    // operator's shelf walks answered it on. The QNAP's ISS tree and the
+    // UniFi tree were walked too and have none; no host agent has one.
+    mikrotikSerial: ENT('14988.1.1.7.3.0'),          // mtxrSerialNumber, twelve characters on both RouterOS switches walked
+    apcUpsSerial: ENT('318.1.1.1.1.2.3.0'),          // upsAdvIdentSerialNumber (an SRT2200, a Smart-UPS X 3000)
+    apcPduSerial: ENT('318.1.1.12.1.6.0'),           // rPDUIdentSerialNumber (an AP7811B)
+    apcPduSerialOld: ENT('318.1.1.4.1.5.0'),         // sPDUIdentSerialNumber - the same PDU answered both
+    entPhysicalClass: '1.3.6.1.2.1.47.1.1.1.1.5',
+    entPhysicalSerialNum: '1.3.6.1.2.1.47.1.1.1.1.11',
 };
 
 /**
@@ -159,7 +173,24 @@ export function summarizeOS(
         }
         return `IOS ${v}`;
     }
+    // Aricent's ISS as it ships (2026-11-14; a QNAP QSW walked in July and
+    // again in November): the description is the one word "SNMPV2" and the
+    // object ID the bare mib-2 root, a pair nothing else here sends. The
+    // number is the stack's own firmware version from its tree, read with
+    // the inventory. It is NOT the maker's: the switch's firmware was
+    // updated between the two walks and every version string it serves
+    // stayed as it was (KNOWN-ISSUES).
+    if (isShippedIss(sysObjectID, d)) {
+        const v = String(osVersion ?? '').trim();
+        return v !== '' ? `Aricent ISS (firmware ${v})` : 'Aricent ISS';
+    }
     return null;
+}
+
+/** An ISS agent whose maker left its system group as Aricent shipped it. */
+export function isShippedIss(sysObjectID: string | null | undefined, sysDescr: string | null | undefined): boolean {
+    return String(sysDescr ?? '').replace(/\s+/g, ' ').trim() === 'SNMPV2'
+        && String(sysObjectID ?? '').replace(/^\./, '') === '1.3.6.1.2.1';
 }
 
 /** What the page and the change record call the OS: the summary, else the agent's own first line. */
@@ -173,6 +204,32 @@ export function osText(
 export function cleanModel(s: unknown): string | null {
     if (s === null || s === undefined) return null;
     return firstLine(String(s), 80);
+}
+
+/**
+ * THE PROCESSOR AS ITS AGENT NAMES IT (hrDeviceDescr of the first processor
+ * row), and the three things an agent can say:
+ *
+ *   a name   kept, less the vendor prefix ("GenuineIntel: Intel(R) N150"),
+ *            which is noise for every purpose this string has
+ *   ''       the agent ANSWERED and named nothing: a Windows guest's agent
+ *            says "Unknown Processor Type" for a virtual processor it
+ *            cannot name. Recorded as naming none - and, being an answer,
+ *            it clears a name an earlier build stored (OPS.recordPoll),
+ *            where no answer keeps it. Until 2026-11-24 those words were
+ *            stored and shown where a model would be: on the hardware
+ *            report, the Devices page and the device's own page.
+ *   null     no answer, or an empty one: what is stored is kept.
+ *
+ * One phrase, the one seen on a real fleet; a placeholder nobody has met is
+ * not guessed at.
+ */
+export const PROCESSOR_UNNAMED = '';
+export function processorName(raw: string | null | undefined): string | null {
+    if (raw === null || raw === undefined) return null;
+    const s = raw.replace(/^[A-Za-z]+Intel:\s*|^AuthenticAMD:\s*/, '').trim();
+    if (s === '') return null;
+    return /^unknown processor type$/i.test(s.replace(/\s+/g, ' ')) ? PROCESSOR_UNNAMED : s;
 }
 
 /** "RouterOS CRS354-48G-4S+2Q+" -> "CRS354-48G-4S+2Q+", for an agent whose private tree did not answer. */
@@ -211,6 +268,68 @@ export function pickEntityModel(...maps: Array<Map<string, unknown> | null | und
     return null;
 }
 
+/** A serial as stored: one line, trimmed, at most this many characters. */
+export const SERIAL_MAX = 64;
+/** How many of a stack's members are listed, and the stored text's limit. */
+export const SERIAL_MEMBERS_MAX = 16;
+export const SERIAL_LIST_MAX = 255;
+
+/**
+ * A serial number as stored; null when empty. AS THE AGENT SENT IT: an
+ * agent's own placeholder ("To Be Filled By O.E.M.") is not filtered,
+ * because no rule here is invented without a real agent's line behind it
+ * (the header), and none of the walks holds one. A typed serial wins over
+ * it on every page (sql/slice78.sql).
+ */
+export function cleanSerial(s: unknown): string | null {
+    if (s === null || s === undefined) return null;
+    return firstLine(String(s), SERIAL_MAX);
+}
+
+/** entPhysicalClass: the two this reads. */
+const ENT_CLASS_CHASSIS = 3;
+const ENT_CLASS_STACK = 11;
+
+/**
+ * ENTITY-MIB: THE DEVICE'S SERIAL IS ITS CHASSIS'S (the operator's ruling,
+ * 2026-11-22: one row a device, a stack's chassis serials in it). A
+ * Catalyst 9300 answers four serials - the stack, the chassis, an uplink
+ * module, a power supply - and only one of them is the switch.
+ *
+ *   - the rows whose class is chassis, in index order, each distinct
+ *     serial: one for a switch, one a member for a stack, joined by ", ";
+ *   - where no chassis row has one, the stack row's;
+ *   - where the agent answers no class at all, the first serial it gives
+ *     (gear that fills the table with one string, as for the model);
+ *   - where it answers classes and none is a chassis or a stack: nothing.
+ *     A power supply's serial shown as the device's would be a wrong
+ *     answer that looks like a right one.
+ *
+ * Both maps are keyed by entPhysicalIndex (a walk's suffix).
+ */
+export function pickEntitySerials(
+    serials: Map<string, unknown> | null | undefined, classes: Map<string, unknown> | null | undefined,
+): string | null {
+    if (!serials || serials.size === 0) return null;
+    const rows = [...serials.entries()]
+        .map(([idx, v]) => ({ idx, n: Number(idx), s: cleanSerial(v) }))
+        .filter((r): r is { idx: string; n: number; s: string } => r.s !== null)
+        .sort((a, b) => (Number.isFinite(a.n) && Number.isFinite(b.n) ? a.n - b.n : a.idx.localeCompare(b.idx)));
+    if (rows.length === 0) return null;
+    if (!classes || classes.size === 0) return rows[0]!.s;
+    const of = (cls: number): string[] => {
+        const out: string[] = [];
+        for (const r of rows) if (Number(classes.get(r.idx)) === cls && !out.includes(r.s)) out.push(r.s);
+        return out;
+    };
+    const chassis = of(ENT_CLASS_CHASSIS);
+    if (chassis.length === 0) return of(ENT_CLASS_STACK)[0] ?? null;
+    const shown = chassis.slice(0, SERIAL_MEMBERS_MAX).join(', ');
+    const more = chassis.length - SERIAL_MEMBERS_MAX;
+    const text = more > 0 ? `${shown} (+${more} more)` : shown;
+    return text.length > SERIAL_LIST_MAX ? `${text.slice(0, SERIAL_LIST_MAX - 1).trimEnd()}…` : text;
+}
+
 /** Whether a MikroTik's installed RouterBOOT is behind the one its RouterOS offers. */
 export function firmwareLags(installed: string | null | undefined, offered: string | null | undefined): boolean {
     const a = String(installed ?? '').trim();
@@ -226,9 +345,18 @@ export function wantsEntityModel(fam: Family | null): boolean {
     return fam === null || fam === 'cisco';
 }
 
+/** The families whose serial, if any, is only in ENTITY-MIB: the ones its
+ *  model is walked there for, and for the same reason. A family with its
+ *  own tree is asked there (MikroTik, APC) or has none (UniFi, hosts). */
+export function wantsEntitySerial(fam: Family | null): boolean {
+    return wantsEntityModel(fam);
+}
+
 /**
  * Whether this poll reads the identity (slice 66): with the daily
- * inventory; once for a device never read; after a restart, since an
+ * inventory; once for a device never read - or whose serial has never been
+ * asked for, which is every device on the day slice 78 lands; after a
+ * restart, since an
  * upgrade always is one; and when the OS words this poll's sysDescr gives
  * differ from the stored ones - an upgrade whose restart the uptime could
  * not show (a device up under the restart judgement's two minutes, found by
@@ -245,5 +373,5 @@ export function wantsIdentityRead(o: {
 
 /** How a recorded change names its field. */
 export const CHANGE_FIELD_WORDS: Readonly<Record<string, string>> = {
-    os: 'OS', hardware: 'hardware', firmware: 'boot firmware',
+    os: 'OS', hardware: 'hardware', firmware: 'boot firmware', serial: 'serial number',
 };

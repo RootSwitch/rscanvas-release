@@ -34,13 +34,25 @@ const cfg = channelConfig();
 console.log(JSON.stringify({ ...cfg, ...isNotifyConfigSane(cfg) }));
 `;
 
-function evaluate(env: Record<string, string>): Result {
+// The same verdict WITH who is told as the database has it (the page's list
+// and the routes): the probe is handed a routing, as the server's health is.
+const PROBE_ROUTED = `
+import { channelConfig, isNotifyConfigSane } from './src/alerts/notify.ts';
+const cfg = channelConfig(JSON.parse(process.env.TEST_ROUTING));
+console.log(JSON.stringify({ ...cfg, ...isNotifyConfigSane(cfg) }));
+`;
+const ROUTE = { id: '1', name: 'R', scope: 'location', target: 'HQ', emails: [] as string[], ntfyTopic: null as string | null,
+    mode: 'also', minSeverity: 'warn', enabled: true };
+const routing = (everyone: { emails: string[]; ntfyTopic: string | null }, routes: Array<typeof ROUTE> = []): string =>
+    JSON.stringify({ everyone, routes, from: { emails: 'page', topic: 'page' } });
+
+function evaluate(env: Record<string, string>, routed?: string): Result {
     const clean: Record<string, string> = { ...process.env } as Record<string, string>;
     for (const k of Object.keys(clean)) {
         if (k.startsWith('ALERT_')) delete clean[k];
     }
-    const r = spawnSync(process.execPath, ['--input-type=module', '-e', PROBE], {
-        env: { ...clean, ...env }, encoding: 'utf8', cwd: process.cwd(),
+    const r = spawnSync(process.execPath, ['--input-type=module', '-e', routed === undefined ? PROBE : PROBE_ROUTED], {
+        env: { ...clean, ...env, ...(routed === undefined ? {} : { TEST_ROUTING: routed }) }, encoding: 'utf8', cwd: process.cwd(),
     });
     const line = r.stdout.trim().split('\n').pop() ?? '';
     try {
@@ -129,6 +141,38 @@ console.log('notification channels: a decision is silent, a mistake is loud\n');
     } else {
         bad('only one of two mistakes was reported', JSON.stringify(r));
     }
+}
+
+// --- who is told lives in the page too (SLICE-NOTIFY-ROUTING-PLAN.md) ----------
+//
+// A relay with no ALERT_SMTP_TO was the mistake above. With the page's lists
+// it is whole as soon as ANYBODY is named - everyone's list, or one route's -
+// and still a mistake when nobody is, said so that the fix is findable.
+{
+    const RELAY = { ALERT_SMTP_HOST: 'mail', ALERT_SMTP_FROM: 'a@b' };
+    const listed = evaluate(RELAY, routing({ emails: ['noc@example.net'], ntfyTopic: null }));
+    if (listed.enabled.join() === 'email' && listed.healthy) ok('a relay and a list in the page: email is on, with no ALERT_SMTP_TO at all');
+    else bad('the page\'s list did not count as a recipient', JSON.stringify(listed));
+    const routed = evaluate(RELAY, routing({ emails: [], ntfyTopic: null }, [{ ...ROUTE, emails: ['team@example.net'] }]));
+    if (routed.enabled.join() === 'email' && routed.healthy) ok('...or one route\'s addresses, everyone\'s list empty');
+    else bad('a route\'s addresses did not count', JSON.stringify(routed));
+    const nobody = evaluate(RELAY, routing({ emails: [], ntfyTopic: null }, [{ ...ROUTE, emails: ['team@example.net'], enabled: false }]));
+    if (!nobody.healthy && nobody.incomplete.email?.join() === 'ALERT_SMTP_TO (or a list on System, Notifications)') {
+        ok('a relay with nobody anywhere - a turned-off route does not count - is still HALF-CONFIGURED, and says where to fix it');
+    } else bad('a relay with nobody to tell passed, or did not say where', JSON.stringify(nobody));
+    const noRelay = evaluate({}, routing({ emails: [], ntfyTopic: null }, [{ ...ROUTE, emails: ['team@example.net'] }]));
+    if (!noRelay.healthy && noRelay.incomplete.email?.join() === 'ALERT_SMTP_HOST,ALERT_SMTP_FROM') {
+        ok('a route with addresses and NO relay is a mistake too: the team would be told nothing');
+    } else bad('a route with nowhere to send from passed health', JSON.stringify(noRelay));
+    const topicOnly = evaluate({}, routing({ emails: [], ntfyTopic: null }, [{ ...ROUTE, ntfyTopic: 'netops' }]));
+    if (!topicOnly.healthy && topicOnly.incomplete.ntfy?.join() === 'ALERT_NTFY_SERVER') ok('...and so is a route with a topic and no ntfy server');
+    else bad('a topic with no server passed health', JSON.stringify(topicOnly));
+    const ntfyOn = evaluate({ ALERT_NTFY_SERVER: 'http://n' }, routing({ emails: [], ntfyTopic: 'all' }));
+    if (ntfyOn.enabled.join() === 'ntfy' && ntfyOn.healthy) ok('a server and a topic in the page: ntfy is on');
+    else bad('the page\'s topic did not count', JSON.stringify(ntfyOn));
+    const none = evaluate({}, routing({ emails: [], ntfyTopic: null }));
+    if (none.healthy && none.enabled.length === 0 && Object.keys(none.incomplete).length === 0) ok('nothing anywhere is still a decision - silent and healthy');
+    else bad('an empty page was read as a mistake', JSON.stringify(none));
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

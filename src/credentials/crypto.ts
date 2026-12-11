@@ -28,6 +28,8 @@ import crypto from 'node:crypto';
 const SALT = 'rscanvas-cred-v1';
 const KEY_LEN = 32;
 const IV_LEN = 12;
+/** GCM's tag, whole. What encrypt writes, and the only length decrypt takes. */
+const TAG_LEN = 16;
 
 let cachedKey: Buffer | null | undefined;
 
@@ -75,7 +77,14 @@ export function decrypt(stored: string): string | null {
     try {
         const [iv, tag, ct] = parts.map((s) => Buffer.from(s, 'base64')) as [Buffer, Buffer, Buffer];
         if (iv.length !== IV_LEN) return null;
-        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+        // THE WHOLE TAG, OR NOTHING (2026-11-28, an outside review). The
+        // length of the nonce was checked and the tag's was not, and the
+        // runtime accepts a GCM tag cut down to four bytes when it is not
+        // told the length to expect: a stored value with twelve of its
+        // sixteen tag bytes removed still decrypted. A cut tag is a weaker
+        // check of the same thing, and nothing this module writes has one.
+        if (tag.length !== TAG_LEN) return null;
+        const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv, { authTagLength: TAG_LEN });
         decipher.setAuthTag(tag);
         return Buffer.concat([decipher.update(ct), decipher.final()]).toString('utf8');
     } catch {

@@ -46,6 +46,7 @@ import {
 import {
     suggestLocations, selectForAdd, selectForForce, locationAssignments,
     normalizeProbeRequest, probedName, addOutcome, normalizeExplicitName,
+    normalizePollInterval, DEVICE_NAME_MAX, POLL_INTERVAL_CEILING_S, probedFor,
     probeStanding, standingFields, parseOnboardChoices, trackedFor, goneSensors,
     type ExistingSensor,
 } from '../src/devices/onboard.ts';
@@ -328,6 +329,55 @@ function main(): void {
             probedName({ host: '10.0.0.1', sysName: 'core-sw-01' }), 'core-sw-01');
         eq('one that does not falls back to the address',
             probedName({ host: '10.0.0.9' }), '10.0.0.9');
+        // An agent whose sysName was never set answers the EMPTY string, and
+        // `??` does not step aside for that: the device was added as "".
+        eq('a sysName that is empty is no name: the address is',
+            [probedName({ host: '10.0.0.9', sysName: '' }), probedName({ host: '10.0.0.9', sysName: '   ' }), probedName({ host: '10.0.0.9', sysName: '\t\r\n' })],
+            ['10.0.0.9', '10.0.0.9', '10.0.0.9']);
+        eq('a line break in what a device calls itself does not reach the roster',
+            probedName({ host: '10.0.0.9', sysName: 'core\r\nsw\u0000-01\u007f' }), 'core sw -01');
+        eq('nor a run of spaces, nor the ends', probedName({ host: '10.0.0.9', sysName: '  core    sw  ' }), 'core sw');
+        eq('three hundred characters are cut to the longest name there is', probedName({ host: 'h', sysName: 'n'.repeat(300) }).length, DEVICE_NAME_MAX);
+        eq('and a cut that lands on a space does not leave it', probedName({ host: 'h', sysName: `${'n'.repeat(DEVICE_NAME_MAX - 1)} tail` }), 'n'.repeat(DEVICE_NAME_MAX - 1));
+        eq('what probedName answers is always a name the add form would take',
+            ['', 'a\nb', 'x'.repeat(500), '  ok  ', '\u0001'].map((s) => normalizeExplicitName(probedName({ host: '10.0.0.9', sysName: s })).ok),
+            [true, true, true, true, true]);
+        eq('a sysName that is not text at all is not a name', probedName({ host: '10.0.0.9', sysName: 42 }), '10.0.0.9');
+    }
+    {
+        // Rediscover: a device is its address AND its port (2026-11-28). Two
+        // agents on one address each took the first result for that address.
+        const probed = [
+            { host: '127.0.0.1', port: 16101, sysName: 'mock-a' },
+            { host: '127.0.0.1', port: 16102, sysName: 'mock-b' },
+            { host: '10.0.0.5', port: 161, sysName: 'sw' },
+        ];
+        eq('two agents on one address: each device gets its own result',
+            [probedFor(probed, '127.0.0.1', 16101)?.sysName, probedFor(probed, '127.0.0.1', 16102)?.sysName], ['mock-a', 'mock-b']);
+        eq('a port nothing was probed on has no result - not the address\'s first one', probedFor(probed, '127.0.0.1', 16103), undefined);
+        eq('an address with one agent is found as before', probedFor(probed, '10.0.0.5', 161)?.sysName, 'sw');
+        eq('a result with no port on it (an older collector\'s) is matched by address', probedFor([{ host: '10.0.0.5', sysName: 'old' }], '10.0.0.5', 161)?.sysName, 'old');
+        eq('a port read back as text still matches', probedFor([{ host: '10.0.0.5', port: '161' }], '10.0.0.5', 161) !== undefined, true);
+    }
+    {
+        // The port and the interval: numbers a device can have.
+        const port = (v: unknown): number | string => {
+            const r = normalizeProbeRequest({ hosts: ['10.0.0.1'], ...(v === undefined ? {} : { port: v }) }, 500);
+            return r.ok ? r.req.port : r.detail;
+        };
+        eq('no port, an empty one, null or 0 is 161', [port(undefined), port(''), port(null), port(0), port('0')], [161, 161, 161, 161, 161]);
+        eq('a port in range is itself, typed as a number or as text', [port(1161), port('1161'), port(1), port(65535)], [1161, 1161, 1, 65535]);
+        const refused = 'the port is a whole number from 1 to 65535';
+        eq('minus five, 70000, 161.5, Infinity and a word are refused in words - each used to go on to the probe',
+            [port(-5), port(70000), port(161.5), port(Infinity), port('ssh')], [refused, refused, refused, refused, refused]);
+
+        eq('an interval is whole seconds from the floor to a day',
+            [normalizePollInterval(60, 30), normalizePollInterval('300', 30), normalizePollInterval(45.5, 30)], [60, 300, 46]);
+        eq('under the floor is the floor, and so is nothing, a word or Infinity',
+            [normalizePollInterval(5, 30), normalizePollInterval(undefined, 30), normalizePollInterval('fast', 30), normalizePollInterval(Infinity, 30),
+                normalizePollInterval('Infinity', 30), normalizePollInterval(null, 30), normalizePollInterval('', 30)],
+            [30, 30, 30, 30, 30, 30, 30]);
+        eq('three thousand million seconds is a day', [normalizePollInterval(3e9, 30), POLL_INTERVAL_CEILING_S], [86400, 86400]);
     }
 
     // --- the two numbers ------------------------------------------------------

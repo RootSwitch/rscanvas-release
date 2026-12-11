@@ -27,26 +27,37 @@
 
 import type dgram from 'node:dgram';
 
+/** The longest version INTEGER read. A version is one byte; this is room for
+ *  any padding a sender might think of, and a bound on the loop. */
+const VERSION_BYTES_MAX = 16;
+
 /**
  * The SNMP version field of a datagram, read from its first bytes without
  * decoding the rest: 0 = v1, 1 = v2c, 3 = v3. Null when the bytes are not the
- * start of an SNMP message, which the library then refuses on its own.
+ * start of an SNMP message.
+ *
+ * READ AS BER, NOT AS THE USUAL SPELLING OF IT (2026-11-28, an outside
+ * review). This took the INTEGER's length to be one short-form byte of 1 to
+ * 4, which is how every agent writes it and not the only way BER allows:
+ * `02 81 01 03` is the same 3 with its length in long form, and
+ * `02 05 00 00 00 00 03` the same 3 with leading zeros. The library decodes
+ * both. This function answered null for both, the trap guard's "is it 3?"
+ * was false, and a version 3 trap the guard exists to refuse was delivered -
+ * shown against the real receiver. The length is read by the same routine as
+ * every other length here, and the value is whatever the bytes add up to.
+ *
+ * A caller that must keep something OUT asks for the versions it lets in
+ * (trap-guard.ts does); "is it the one I refuse" was the question that failed.
  */
 export function snmpVersion(buf: Buffer): number | null {
     // SEQUENCE, a length (short or long form), then INTEGER version.
     if (buf.length < 5 || buf[0] !== 0x30) return null;
-    let i = 1;
-    const len0 = buf[i++] as number;
-    if (len0 & 0x80) {
-        const n = len0 & 0x7f;
-        if (n === 0 || n > 4) return null;
-        i += n;
-    }
-    if (i + 2 >= buf.length || buf[i] !== 0x02) return null;
-    const vlen = buf[i + 1] as number;
-    if (vlen < 1 || vlen > 4 || i + 2 + vlen > buf.length) return null;
+    const seq = berHeader(buf, 0);
+    if (seq === null || buf[seq.body] !== 0x02) return null;
+    const ver = berHeader(buf, seq.body);
+    if (ver === null || ver.len < 1 || ver.len > VERSION_BYTES_MAX || ver.body + ver.len > buf.length) return null;
     let v = 0;
-    for (let k = 0; k < vlen; k++) v = v * 256 + (buf[i + 2 + k] as number);
+    for (let k = 0; k < ver.len; k++) v = v * 256 + (buf[ver.body + k] as number);
     return v;
 }
 

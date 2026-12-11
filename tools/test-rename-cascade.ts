@@ -53,9 +53,15 @@ const TAKEN = 'rename-test-taken';       // a name whose policy already stands
 const BOARD = 'rename-test-board';
 const HOST = '192.0.2.201';
 const HOST2 = '192.0.2.202';
+const RULE = 'rename-test-rule';
+const RULE2 = 'rename-test-rule-bystander';
+/** The alert kinds whose key carries the device's name (store/ops.ts renameDevice lists them once). */
+const NAME_KEYED = ['device', 'reboot', 'devchange', 'pingloss', 'lograte'] as const;
 
 async function cleanup(): Promise<void> {
     await q(`DELETE FROM boards WHERE name = $1`, [BOARD]);
+    await q(`DELETE FROM event_rules WHERE name = ANY($1::text[])`, [[RULE, RULE2]]);
+    await q(`DELETE FROM alerts WHERE label LIKE 'rename-test %'`);
     await q(`DELETE FROM maintenance_windows WHERE scope = 'device' AND target = ANY($1::text[])`, [[OLD, NEW, OTHER, TAKEN]]);
     await q(`DELETE FROM maintenance_schedules WHERE scope = 'device' AND target = ANY($1::text[])`, [[OLD, NEW, OTHER, TAKEN]]);
     // The clash step's standing policy is under a name no device carries;
@@ -86,6 +92,24 @@ async function main(): Promise<void> {
              VALUES ('device', $1, '{1,2,3,4,5,6,7}', '03:00', 10, 'UTC', 'rename test'),
                     ('device', $2, '{1,2,3,4,5,6,7}', '03:00', 10, 'UTC', 'bystander')`, [OLD, OTHER]);
     await q(`INSERT INTO notify_policy (scope, target, note) VALUES ('device', $1, 'rename test'), ('device', $2, 'bystander')`, [OLD, OTHER]);
+    // A log rule scoped to the device (slice 70), and the bystander's. The
+    // rule's scope is the device's NAME.
+    await q(`INSERT INTO event_rules (name, pattern, severity, scope_kind, scope_value)
+             VALUES ($1, 'link down', 'warn', 'device', $2), ($3, 'link down', 'warn', 'device', $4)`,
+        [RULE, OLD, RULE2, OTHER]);
+    // An open alert of every kind keyed by the device's name, one keyed by
+    // an entity's code (its key must NOT move), and the bystander's.
+    const plant = (key: string, kind: string, host: string): Promise<unknown[]> => q(
+        `INSERT INTO alerts (alert_key, state, severity, kind, host, label, first_breach_ts, raised_ts, last_seen_ts)
+         VALUES ($1, 'active', 'warn', $2, $3, 'rename-test ' || $1, now(), now(), now())`, [key, kind, host]);
+    for (const k of NAME_KEYED) await plant(`${k}:${OLD}`, k, OLD);
+    await plant('if:RNIF9:down', 'if-down', OLD);
+    await plant(`pingloss:${OTHER}`, 'pingloss', OTHER);
+    const armedBefore = await OPS.eventRules();
+    if (!armedBefore.ok) throw new Error('could not read the rules');
+    eq('before: the scoped rule hears its device',
+        armedBefore.rows.find((x) => x.name === RULE)?.scope_devices, [OLD]);
+
     // Four shapes: bound with the generated label, bound with a label the
     // operator changed, a bystander device, and a text shape with no bind.
     const doc = {
@@ -106,6 +130,28 @@ async function main(): Promise<void> {
     eq('its maintenance window and its repeating window carried', row.windows, 2);
     eq('its notify policy carried', row.policies, 1);
     eq('the one board holding it rewritten', row.boards, 1);
+    eq('the log rule scoped to it carried, and counted', row.rules, 1);
+    eq('its six open alerts carried', row.alerts, 6);
+
+    // The rule that went quiet: left under the old name it matched no device
+    // at all, and a rule that hears nothing looks like one with nothing to hear.
+    const armed = await OPS.eventRules();
+    if (!armed.ok) throw new Error('could not read the rules');
+    eq('the scoped rule still hears its device, under the new name',
+        armed.rows.find((x) => x.name === RULE)?.scope_devices, [NEW]);
+    eq('the bystander\'s rule is untouched', armed.rows.find((x) => x.name === RULE2)?.scope_devices, [OTHER]);
+
+    // The keys: all five kinds that carry the name, or an open alert of one
+    // clears as source-removed at the next scan and is raised again.
+    const al = await q<{ alert_key: string; host: string }>(
+        `SELECT alert_key, host FROM alerts WHERE label LIKE 'rename-test %' ORDER BY alert_key`);
+    eq('every alert keyed by the device\'s name is keyed by the new one - restart, change, ping loss and log rate as device-down always was',
+        al.filter((a) => a.host === NEW).map((a) => a.alert_key),
+        [...NAME_KEYED.map((k) => `${k}:${NEW}`), 'if:RNIF9:down'].sort());
+    eq('an alert keyed by an entity\'s code keeps its key and takes the host',
+        al.find((a) => a.alert_key === 'if:RNIF9:down')?.host, NEW);
+    eq('no key is left under the old name', al.filter((a) => a.alert_key.endsWith(`:${OLD}`)).length, 0);
+    eq('the bystander\'s alert is untouched', al.filter((a) => a.host === OTHER).map((a) => a.alert_key), [`pingloss:${OTHER}`]);
 
     const win = await q<{ target: string; n: string }>(
         `SELECT target, count(*)::text AS n FROM maintenance_windows WHERE scope = 'device' AND target = ANY($1::text[]) GROUP BY target ORDER BY target`,

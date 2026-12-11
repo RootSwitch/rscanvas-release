@@ -142,6 +142,16 @@ const INFORM_INT2_32 = Buffer.from('30530201010408616e797468696e67a6440201010201
     eq('text is not SNMP', snmpVersion(Buffer.from('<14>hello there')), null);
     eq('a truncated header is not SNMP', snmpVersion(Buffer.from('300502', 'hex')), null);
     eq('an empty datagram is not SNMP', snmpVersion(Buffer.alloc(0)), null);
+    // The version INTEGER as BER allows it and no agent writes it (2026-11-28):
+    // read as "not SNMP" where the library read 3, and so let through.
+    eq('a version whose own length is in long form is still that version', snmpVersion(Buffer.from('300602810103ff', 'hex')), 3);
+    eq('and with two length bytes', snmpVersion(Buffer.from('30070282000103ff', 'hex')), 3);
+    eq('a version padded with leading zeros to five bytes is still that version', snmpVersion(Buffer.from('30090205000000000300', 'hex')), 3);
+    eq('a v2c version spelled the long way reads 1', snmpVersion(Buffer.from('300602810101ff', 'hex')), 1);
+    eq('a version field that is not 0, 1 or 3 is read as what it says', snmpVersion(Buffer.from('3005020102', 'hex')), 2);
+    eq('a version whose length runs past the datagram is not SNMP', snmpVersion(Buffer.from('30050281090300', 'hex')), null);
+    eq('an indefinite length is not read', snmpVersion(Buffer.from('30050280030000', 'hex')), null);
+    eq('seventeen bytes of version is not a version', snmpVersion(Buffer.from('3013' + '0211' + '00'.repeat(16) + '03', 'hex')), null);
     const s = logSafe('u2\r\n2026-10-01T00:00:00Z [ingest] forged');
     eq('a CR LF in logged text cannot start a new line', s.includes('\n') || s.includes('\r'), false);
 
@@ -152,6 +162,12 @@ const INFORM_INT2_32 = Buffer.from('30530201010408616e797468696e67a6440201010201
     eq('a terminal escape cannot reach the terminal', escapeControl(`red${String.fromCharCode(27)}[31m`), 'red\\u001b[31m');
     eq('nor a Unicode line separator', escapeControl(`a${String.fromCharCode(0x2028)}b`), 'a\\u2028b');
     eq('a tab stays - it cannot start a line', escapeControl('a\tb'), 'a\tb');
+    // The C1 codes (2026-11-28): 0x9b is a one-character CSI to a terminal
+    // that reads eight-bit controls. Only NEL of the thirty-two was escaped.
+    eq('an eight-bit CSI cannot reach the terminal either', escapeControl(`red${String.fromCharCode(0x9b)}31m`), 'red\\u009b31m');
+    eq('nor any other C1 code, nor DEL',
+        [0x80, 0x85, 0x90, 0x9f, 0x7f].map((c) => escapeControl(String.fromCharCode(c))), ['\\u0080', '\\u0085', '\\u0090', '\\u009f', '\\u007f']);
+    eq('a letter with an accent is a letter', escapeControl(String.fromCharCode(0xe9, 0xa0)), String.fromCharCode(0xe9, 0xa0));
     const err = safeLogArgs([new Error('agent said\nforged')])[0];
     eq('an Error, stack and all, is one line', String(err).includes('\n'), false);
     eq('an object is left to console.log, which escapes inside it', safeLogArgs([{ a: 'x\n' }])[0], { a: 'x\n' });
@@ -176,7 +192,64 @@ console.log('\none datagram cannot stop the receiver (review F1, F10) - loopback
     eq('the receiver is guarded', guardTrapReceiver(receiver, (why) => drops.push(why)), 1);
     const sock = dgram.createSocket('udp4');
     const send = (b: Buffer): Promise<void> => new Promise((ok) => sock.send(b, port, '127.0.0.1', () => ok()));
+    let answered = 0;
+    sock.on('message', () => { answered++; });
     await new Promise((ok) => setTimeout(ok, 200));
+
+    // --- a version 3 message spelled the ways the guard did not read ----------
+    // A little BER, enough for a v3 noAuthNoPriv trap, a v3 discovery and a
+    // v2c trap, each with its version field written as asked.
+    const blen = (n: number): number[] => (n < 128 ? [n] : n < 256 ? [0x81, n] : [0x82, n >> 8, n & 0xff]);
+    const tlv = (tag: number, body: number[]): number[] => [tag, ...blen(body.length), ...body];
+    const int = (v: number): number[] => tlv(0x02, v < 128 ? [v] : [v >> 8, v & 0xff]);
+    const str = (s: string | number[]): number[] => tlv(0x04, typeof s === 'string' ? [...Buffer.from(s)] : s);
+    const oid = (dotted: string): number[] => {
+        const parts = dotted.split('.').map(Number);
+        const out = [(parts[0] as number) * 40 + (parts[1] as number)];
+        for (const n of parts.slice(2)) {
+            const b = [n & 0x7f];
+            for (let x = n >> 7; x > 0; x >>= 7) b.unshift((x & 0x7f) | 0x80);
+            out.push(...b);
+        }
+        return tlv(0x06, out);
+    };
+    const VERSION = {
+        usual: (v: number) => [0x02, 0x01, v],
+        longForm: (v: number) => [0x02, 0x81, 0x01, v],
+        fourBytes: (v: number) => [0x02, 0x04, 0, 0, 0, v],
+        fiveBytes: (v: number) => [0x02, 0x05, 0, 0, 0, 0, v],
+    };
+    const trapVarbinds = (mark: string): number[] => tlv(0x30, [
+        ...tlv(0x30, [...oid('1.3.6.1.2.1.1.3.0'), ...tlv(0x43, [1])]),
+        ...tlv(0x30, [...oid('1.3.6.1.6.3.1.1.4.1.0'), ...oid('1.3.6.1.6.3.1.1.5.3')]),
+        ...tlv(0x30, [...oid(mark), ...str('spelled another way')]),
+    ]);
+    const V3_MARK = '1.3.6.1.4.1.99999.3';
+    const V2_MARK = '1.3.6.1.4.1.99999.2';
+    const v3Message = (version: number[], discovery: boolean): Buffer => {
+        const engine = discovery ? [] : [...Buffer.from('8000000001020304', 'hex')];
+        const global = tlv(0x30, [...int(4242), ...int(65507), ...str([discovery ? 0x04 : 0x00]), ...int(3)]);
+        const usm = str(tlv(0x30, [...str(engine), ...int(0), ...int(0), ...str(discovery ? '' : 'anyone'), ...str(''), ...str('')]));
+        const pdu = discovery
+            ? tlv(0xa0, [...int(7), ...int(0), ...int(0), ...tlv(0x30, [])])
+            : tlv(0xa7, [...int(7), ...int(0), ...int(0), ...trapVarbinds(V3_MARK)]);
+        return Buffer.from(tlv(0x30, [...version, ...global, ...usm, ...tlv(0x30, [...str(engine), ...str(''), ...pdu])]));
+    };
+    const v2cTrap = (version: number[]): Buffer => Buffer.from(tlv(0x30, [
+        ...version, ...str('public'), ...tlv(0xa7, [...int(9), ...int(0), ...int(0), ...trapVarbinds(V2_MARK)]),
+    ]));
+    for (const spell of [VERSION.longForm, VERSION.fourBytes, VERSION.fiveBytes]) await send(v3Message(spell(3), false));
+    await send(v3Message(VERSION.longForm(3), true));
+    await send(v3Message(VERSION.fiveBytes(3), true));
+    // The same spellings on a v2c trap are a v2c trap: they must still arrive.
+    await send(v2cTrap(VERSION.usual(1)));
+    await send(v2cTrap(VERSION.longForm(1)));
+    // And what is not v1 or v2c at all stops at the guard, never at the library.
+    await send(Buffer.from('<14>hello there, this is not SNMP'));
+    await send(Buffer.from(tlv(0x30, [...VERSION.usual(2), ...str('public')])));
+    await new Promise((ok) => setTimeout(ok, 300));
+    const afterSpellings = { delivered: [...delivered], drops: [...drops], answered };
+
     await send(INFORM_BITSTRING);
     await send(INFORM_INT2_32);
     // A v3 noAuthNoPriv trap under an invented user name, which net-snmp
@@ -194,9 +267,21 @@ console.log('\none datagram cannot stop the receiver (review F1, F10) - loopback
     eq('both Informs are still recorded - only their acknowledgement failed',
         delivered.filter((d) => d.startsWith('166:')).length, 2);
     eq('and each failed acknowledgement is counted', drops.filter((d) => d === 'ack').length, 2);
-    eq('the v3 trap is refused before the library parses it', drops.filter((d) => d === 'v3').length, 1);
+    eq('the v3 trap is refused before the library parses it',
+        drops.filter((d) => d === 'v3').length - afterSpellings.drops.filter((d) => d === 'v3').length, 1);
+    // The spellings (2026-11-28). Before the version was read as BER, the
+    // long-form and five-byte traps were DELIVERED and the discoveries
+    // answered with a Report to the sender's address.
+    eq('a v3 trap with its version in long form, in four bytes and in five: all three refused as v3, and both discoveries',
+        afterSpellings.drops.filter((d) => d === 'v3').length, 5);
+    eq('none of them delivered', afterSpellings.delivered.filter((d) => d.endsWith(V3_MARK)).length, 0);
+    eq('and nothing sent back to the address that asked', afterSpellings.answered, 0);
+    eq('a v2c trap spelled the usual way and the long way both arrive: a spelling is not a refusal',
+        afterSpellings.delivered.filter((d) => d === `167:${V2_MARK}`).length, 2);
+    eq('text and a version 2 message stop at the guard as malformed', afterSpellings.drops.filter((d) => d === 'malformed').length, 2);
+    eq('so the library is never asked to parse them', afterSpellings.drops.filter((d) => d.startsWith('error:')).length, 0);
     eq('so no error text carrying its user name is produced', drops.some((d) => d.includes('forged')), false);
-    eq('an ordinary v2c trap still arrives', delivered.filter((d) => d.startsWith('167:')).length, 1);
+    eq('an ordinary v2c trap still arrives', delivered.filter((d) => d.startsWith('167:') && !d.endsWith(V2_MARK)).length, 1);
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

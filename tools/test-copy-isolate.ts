@@ -86,5 +86,17 @@ console.log('\na lane refusal stops the search the same way:');
     eq('all four come back, in order', r.requeue, [1, 2, 3, 4]);
 }
 
+console.log('\nwhich errors are a row\'s is the caller\'s to say (the sample writer adds a duplicate key):');
+{
+    const dup = (part: number[]): Promise<{ ok: boolean; rowCount: number }> => {
+        if (part.includes(2)) throw Object.assign(new Error('duplicate key'), { code: '23505' });
+        return Promise.resolve({ ok: true, rowCount: part.length });
+    };
+    const asBefore = await copyIsolating([1, 2, 3, 4], dup);
+    eq('by default a duplicate key stops the search and everything comes back', [asBefore.written, asBefore.dropped, asBefore.requeue], [0, [], [1, 2, 3, 4]]);
+    const named = await copyIsolating([1, 2, 3, 4], dup, (err) => (err as { code?: string }).code === '23505');
+    eq('named as a row\'s, it costs that row alone', [named.written, named.dropped, named.requeue], [3, [2], []]);
+}
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);
 process.exitCode = fail === 0 ? 0 : 1;

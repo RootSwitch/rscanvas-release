@@ -18,12 +18,13 @@
 // to count and name interfaces. No counters, no last values, nothing written.
 // A probe answers "is this the device you meant" and nothing else.
 
-import { createSession, get, walk, asString, asNumber, SnmpError, type Target } from './snmp.ts';
+import { createSession, get, walk, walkMany, asString, asNumber, SnmpError, type Target } from './snmp.ts';
 import { SYS, HR, IF, IFX, defaultTracked } from './oids.ts';
 import { capEntities, ENTITY_CAPS } from './caps.ts';
 import { CONFIG } from '../config.ts';
 import {
-    matchVendor, pickRamRow, fsTracked, plausibleC, fanTracked, stateTracked, tempNameValid,
+    matchVendor, vendorsToProbe, vendorFromProbe, atOwnLimit,
+    pickRamRow, fsTracked, plausibleC, fanTracked, stateTracked, tempNameValid,
     decodeExtendName, extendKind, sensorRaw,
     HR_SENSORS, HR_STORAGE_RAM, HR_STORAGE_FIXEDDISK, LM_TEMP,
     NSEXTEND_OUTPUT, UPS_OUTPUT_SOURCE,
@@ -52,6 +53,9 @@ export interface ProbeEntity {
 
 export interface ProbeResult {
     host: string;
+    /** The port asked. With the address it says WHICH device this is: two
+     *  agents on one address differ only here. */
+    port?: number;
     ok: boolean;
     sysName: string | null;
     sysDescr: string | null;
@@ -88,7 +92,21 @@ export async function discoverSensors(
     sysDescr: string | null,
 ): Promise<ProbeEntity[]> {
     const out: ProbeEntity[] = [];
-    const vendor: Vendor | null = matchVendor(sysObjectID, sysDescr);
+    let vendor: Vendor | null = matchVendor(sysObjectID, sysDescr);
+    // AN AGENT THAT NAMES NOBODY (2026-11-14): an ISS switch says "mib-2"
+    // for its object ID and one word for its description, and is known only
+    // by its own tree answering. One GET of the probe OIDs, and only for an
+    // agent nothing above matched; an agent that refuses it - SNMPv1 fails
+    // the whole request for one missing name - simply has no vendor.
+    if (vendor === null) {
+        const probes = vendorsToProbe().map((v) => v.probe as string);
+        if (probes.length > 0) {
+            try {
+                const got = await get(session, probes);
+                vendor = vendorFromProbe((oid) => asString(got.get(oid) ?? null));
+            } catch { /* no vendor */ }
+        }
+    }
 
     // EVERY DISCOVERY WALK IS DEADLINE-BOUNDED, and the reason was measured,
     // not imagined: walking an UNSERVED subtree against the lab's own mock
@@ -121,14 +139,17 @@ export async function discoverSensors(
                 base = vendor.cpu.fallback;
             }
             if (rows.size > 0) {
-                push('cpu', 'cpu', 'CPU', true,
+                push('cpu', 'cpu', 'CPU', vendor.cpu.tracked !== false,
                     { style: 'gauge-avg', oids: [...rows.keys()].map((i) => `${base}.${i}`) });
                 cpuFound = true;
             }
         } else {
             const v = await get(session, [vendor.cpu.oid]);
             if (v.get(vendor.cpu.oid) !== undefined && v.get(vendor.cpu.oid) !== null) {
-                push('cpu', 'cpu', 'CPU', true, { style: 'gauge-avg', oids: [vendor.cpu.oid] });
+                // Listed and not watched where the vendor's entry says the
+                // reading is no gauge (an ISS switch's: 0 or 99).
+                push('cpu', 'cpu', 'CPU', vendor.cpu.tracked !== false,
+                    { style: 'gauge-avg', oids: [vendor.cpu.oid] });
                 cpuFound = true;
             }
         }
@@ -208,12 +229,18 @@ export async function discoverSensors(
     //    junk (unconnected headers reading 0, wrapped negatives).
     if (vendor?.temp !== undefined) {
         if (vendor.temp.style === 'scalars') {
-            const got = await get(session, vendor.temp.sensors.map((t) => t.oid));
+            const got = await get(session, vendor.temp.sensors.flatMap(
+                (t) => (t.limitOid !== undefined ? [t.oid, t.limitOid] : [t.oid])));
             for (const t of vendor.temp.sensors) {
                 const raw = asNumber(got.get(t.oid) ?? null);
                 if (raw === null) continue;
+                // A reading that sits exactly on the agent's own limit for
+                // it is the limit read back (sensors.ts atOwnLimit): listed,
+                // not watched.
+                const limit = t.limitOid !== undefined ? asNumber(got.get(t.limitOid) ?? null) : null;
                 push('temp', `v-${t.oid.split('.').slice(-2).join('.')}`, `Temp: ${t.name}`,
-                    plausibleC(raw / t.div), { style: 'div', valueOid: t.oid, div: t.div });
+                    plausibleC(raw / t.div) && !atOwnLimit(raw, limit),
+                    { style: 'div', valueOid: t.oid, div: t.div });
             }
         } else if (vendor.temp.style === 'walk-tenthF') {
             const rows = await boundedWalk(vendor.temp.oid);
@@ -324,6 +351,12 @@ export async function discoverSensors(
                 push('temp', `v-${m.oid}`, m.name,
                     plausibleC(v === null ? null : v / m.div),
                     { style: 'div', valueOid: m.oid, div: m.div });
+            } else if (m.pct === true) {
+                // A percentage and no sizes (an ISS switch's memory and
+                // flash): the 'pct' style reads it as that percent of a
+                // hundred, and the unit tells the card and the chart.
+                push(m.kind, `v-${m.oid}`, m.name, true,
+                    { style: 'pct', valueOid: m.oid, div: m.div, unit: '%' });
             } else {
                 push(m.kind, `v-${m.oid}`, m.name, true,
                     { style: 'div', valueOid: m.oid, div: m.div, unit: m.unit, max: m.max });
@@ -386,7 +419,7 @@ export async function discoverSensors(
  */
 export async function probeTarget(target: Target): Promise<ProbeResult> {
     const result: ProbeResult = {
-        host: target.host, ok: false, sysName: null, sysDescr: null, sysLocation: null,
+        host: target.host, port: target.port, ok: false, sysName: null, sysDescr: null, sysLocation: null,
         entities: [], trackedCount: 0, trackedUpCount: 0, notes: [], error: null, errorKind: null,
     };
     const session = createSession(target);
@@ -404,22 +437,30 @@ export async function probeTarget(target: Target): Promise<ProbeResult> {
         result.sysLocation = asString(sys.get(SYS.sysLocation) ?? null);
         const sysObjectID = asString(sys.get(SYS.sysObjectID) ?? null);
 
-        const [names, descrs, types, aliases, highSpeed, speed, connector, oper] = await Promise.all([
-            walk(session, IFX.ifName),
-            walk(session, IF.ifDescr),
-            walk(session, IF.ifType),
-            walk(session, IFX.ifAlias),
-            walk(session, IFX.ifHighSpeed),
-            walk(session, IF.ifSpeed),
+        // UNDER THE POLLER'S BOUND (2026-11-28, an outside review). These
+        // eight ran all at once, where the poller walks at most
+        // SNMP_WALK_CONCURRENCY at a time (6) because a RouterOS agent drops
+        // requests past eight or so in flight (config.ts) - so the one path
+        // that meets a device for the first time was the one that could
+        // overrun it. walkMany keeps the order and the bound.
+        const [names, descrs, types, aliases, highSpeed, speed, connector, oper] = await walkMany(session, [
+            IFX.ifName,
+            IF.ifDescr,
+            IF.ifType,
+            IFX.ifAlias,
+            IFX.ifHighSpeed,
+            IF.ifSpeed,
             // One more ifXTable column, walked at DISCOVERY only. An agent
             // that does not implement it returns nothing and every value
             // reads null, which defaultTracked treats as "no opinion".
-            walk(session, IFX.ifConnectorPresent),
+            IFX.ifConnectorPresent,
             // Link state NOW, for the add step's "active ports only" choice
             // (2026-10-02). Read here and carried to the add; the poller reads
             // its own every cycle, so nothing stores this one.
-            walk(session, IF.ifOperStatus),
-        ]);
+            IF.ifOperStatus,
+        ]) as [Awaited<ReturnType<typeof walk>>, Awaited<ReturnType<typeof walk>>, Awaited<ReturnType<typeof walk>>,
+            Awaited<ReturnType<typeof walk>>, Awaited<ReturnType<typeof walk>>, Awaited<ReturnType<typeof walk>>,
+            Awaited<ReturnType<typeof walk>>, Awaited<ReturnType<typeof walk>>];
 
         // Index off ifDescr rather than ifName: ifName is in the ifXTable and
         // an older agent may not answer it at all, while ifDescr is IF-MIB and

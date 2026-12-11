@@ -8,7 +8,7 @@ driven by your own network diagram. Node with TypeScript over PostgreSQL,
 with each concern on its own runtime and its own bounded share of the
 database, so a slow query cannot stall a poll.
 
-**Status: beta (0.1.0-beta.1).** Its features are settled; what changes from
+**Status: beta (0.1.0-beta.2).** Its features are settled; what changes from
 here is polish and fixes, under the promises below. One
 operator has run it for a season on a home network of about forty devices of
 mixed make, and it has been load-tested to 30,000 tracked entities - on a
@@ -19,7 +19,10 @@ from each earlier alpha, backup and restore, uninstall, power loss, a
 database outage, a full disk, and a new user's first fifteen minutes in the
 browser. The fourth fixes what running the third on that network and on the
 30,000-entity lab turned up. The seventh adds service checks: web pages,
-TCP ports, and voice and bandwidth tests to your sites.
+TCP ports, and voice and bandwidth tests to your sites. The second beta adds
+what a season of running the first asked for: a daily summary, a hardware
+report, a port's history, how much each device logs, and what a level
+would have done - and makes some alerts harder to raise by accident.
 `docs/WHAT-IT-WATCHES.md` lists everything it collects and every alert it can
 raise, with the shipped defaults; `KNOWN-ISSUES.md` says what is missing or
 untested; `TESTING.md` says what was measured and how; `CHANGELOG.md` says
@@ -104,7 +107,11 @@ so they show the page as the code now draws it.
   overrides, device-down and interface-down conditions, a pending/active/
   clearing state machine, maintenance windows that withhold notification,
   notify policies by device, location or application, escalation debt, and
-  delivery by email, ntfy or syslog with a ledger of what is owed. A
+  delivery by email, ntfy or syslog with a ledger of what is owed. Who is
+  told is set in the page: everyone, and routes that send a location's or
+  an application's alerts to its own people, as well or instead. A daily
+  summary by email, to its own list, says what is open, what raised since
+  the last one and how RSCanvas itself is - sent on a quiet day too. A
   device's polled alerts (down, interfaces, sensors) can be muted, one device
   or a selection at a time; its syslog and trap rules still alert. Adding a
   device asks whether to track all its ports or only those up now, and
@@ -119,9 +126,14 @@ so they show the page as the code now draws it.
   against the window before. Service health by site: the last voice and
   bandwidth tests against the run before and the day's lowest, and every
   web and TCP check. On the Reports tab, an interface traffic report gives
-  GB in and out per day with peaks and coverage, and a services report each
+  GB in and out per day with peaks and coverage, a services report each
   check's average, worst and standard deviation per day and over the
-  period - on the page or as CSV.
+  period, an availability report each device's share of pings answered and
+  its outages, and an alerts report which alerts raise most, what they cost
+  in messages, what the maintenance windows held, and which keep the same
+  time of day, and a hardware report every device's model, serial number
+  and what it runs - read from the device where its agent says, typed
+  where it does not - on the page or as CSV.
 - **Boards and the wall.** Boards generated from the device list by location
   or application - one group, several, or the whole fleet - laid out
   automatically to fit each screen, the text as large as the screen allows,
@@ -223,9 +235,9 @@ from `ADMIN_USERNAME`, default `admin`). Without `COLLECTOR_ENABLED=1`
 nothing is polled and without `JOBS_ENABLED=1` nothing is rolled up or
 expired; retention stays a dry run until `RETENTION_DRY_RUN=0`, and with no
 `RSCANVAS_SECRET` credential profiles are off. The installer sets all four.
-`npm test` runs the offline suite: seventy-three test files, twenty static
+`npm test` runs the offline suite: one hundred test files, twenty static
 checkers, the scripts' own self-tests and a type check, no database needed.
-Sixteen more test files need a database or a browser, and say so.
+Seventeen more test files need a database or a browser, and say so.
 
 ## Configuration
 
@@ -247,6 +259,8 @@ The ones that matter first:
 | `TRUST_PROXY` | `1` behind a reverse proxy: the client address is the last `X-Forwarded-For` entry, which the proxy wrote. Set it only when every connection comes through the proxy - `BIND_ADDRESS=127.0.0.1` with the proxy on the same box |
 | `COOKIE_SECURE` | the session cookie's Secure flag: on by default with `TLS_CERT`; set `1` behind a proxy that terminates TLS |
 | `POLL_CONCURRENCY`, `POLL_DOWN_CONCURRENCY` | in-flight polls, and how many of them may be retries of down devices (half the pool by default) |
+| `POLL_TICK_MS` | how often the scheduler looks for devices that have come due, in milliseconds: 500. It also looks whenever a poll finishes, so this is how late a poll can start when nothing else is finishing. 1000 is what it was up to 0.1.0-beta.1; 250 starts polls more nearly on time, for more processor time on a large fleet |
+| `COLLECTOR_SYNC_COMMIT` | `1` makes each of the collector's commits wait for the drive, as PostgreSQL does by default. Unset or `0` they do not, and the drive is asked to write a good deal less (the changelog has the figures); after a database crash or a power cut its last half second or so of readings may then be missing |
 | `RAW_RETENTION_DAYS`, `MESSAGE_RETENTION_DAYS` | how many days of samples and messages to keep |
 | `ALERT_SMTP_*`, `ALERT_NTFY_*`, `ALERT_SYSLOG_*` | notification channels |
 | `ALERT_NOTIFY_BURST`, `ALERT_NOTIFY_PER_MINUTE` | how many alerts a channel sends one by one: 60 at once, then 60 a minute; past that they wait and go out together as one message a minute, never dropped |

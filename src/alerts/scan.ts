@@ -52,9 +52,13 @@ import { groupConditions } from './groups.ts';
 import { fanStopConditions } from './fanstop.ts';
 import { deviceChangeConditions } from './changes.ts';
 import { pingLossConditions } from './pingloss.ts';
+import { linkFlapConditions, LINK_FLAP_KIND } from './linkflap.ts';
+import { speedDropConditions } from './speeddrop.ts';
+import { logRateConditions, logRateWindow, windowLines, LOG_RATE_KIND } from './lograte.ts';
+import { noReadingConditions } from './noreading.ts';
 import {
     evaluate, buildOverrideIndex, REBOOT_DEFAULT, TEMP_CHANGE_DEFAULT, TEMP_ROOM_DEFAULT, FAN_STOPPED_DEFAULT,
-    DEVICE_CHANGE_DEFAULT, PING_LOSS_DEFAULT,
+    DEVICE_CHANGE_DEFAULT, PING_LOSS_DEFAULT, NO_READING_DEFAULT,
     type Condition, type RulesConfig, type ScanDoc, type ScanInterface, type ScanMetric, type ScanService,
 } from './rules.ts';
 import {
@@ -106,7 +110,16 @@ export const DEFAULT_RULES: RulesConfig = {
         down: { enabled: true, severity: 'crit' },
         errors: { warn: 1, crit: 10 },
         discards: { warn: 5, crit: 50 },
+        // ...and only where they are at least this percentage of the traffic
+        // that way (rules.ts DISCARD_SHARE_KIND says why, and why half a
+        // percent). ALERT_RULES_JSON's ifRules.discardShare overrides it;
+        // null there is the rule as it was.
+        discardShare: { warn: 0.5, crit: null },
         util: { warn: 80, crit: 95 },
+        // Link flapping (alerts/linkflap.ts): no default - how many drops an
+        // hour is too many is the port's owner's to say. Alerts once a level
+        // is set.
+        flap: null,
     },
     deviceDown: { enabled: true, severity: 'crit' },
     services: {
@@ -130,6 +143,11 @@ export const DEFAULT_RULES: RulesConfig = {
     deviceChange: DEVICE_CHANGE_DEFAULT,
     // An outside target losing pings (slice 68): off - rules.ts PING_LOSS_DEFAULT says why.
     pingLoss: PING_LOSS_DEFAULT,
+    // How much a device logs (alerts/lograte.ts): no default - what a device
+    // should be saying is its operator's to say. Alerts once a level is set.
+    logRate: null,
+    // A watched sensor with no reading (slice 76): on - rules.ts NO_READING_DEFAULT says why.
+    noReading: NO_READING_DEFAULT,
     overrides: [],
 };
 
@@ -158,6 +176,8 @@ export function loadRulesConfig(): RulesConfig {
         fanStopped: parsed.fanStopped ?? DEFAULT_RULES.fanStopped,
         deviceChange: parsed.deviceChange ?? DEFAULT_RULES.deviceChange,
         pingLoss: parsed.pingLoss ?? DEFAULT_RULES.pingLoss,
+        logRate: parsed.logRate ?? DEFAULT_RULES.logRate,
+        noReading: parsed.noReading ?? DEFAULT_RULES.noReading,
         overrides: parsed.overrides ?? [],
     };
 }
@@ -304,8 +324,58 @@ export async function scanTick(now = new Date()): Promise<ScanResult> {
     if (!devices.ok) throw new Error(`lane refused the device roster (${devices.reason})`);
     const ifaces = await OPS.alertScanInterfaces();
     if (!ifaces.ok) throw new Error(`lane refused the interface view (${ifaces.reason})`);
+    // LINK FLAPPING (alerts/linkflap.ts): each port's drops over the rule's
+    // window, read only while some level is set - the rule ships with none,
+    // and a fleet that never sets one pays nothing. Read apart from the
+    // interface view, and a refusal is not thrown: it costs this one rule
+    // its evidence (null freezes it) and never the alerting beside it.
+    const flapSet = cfg.ifRules.flap != null
+        || (cfg.overrides ?? []).some((o) => o.kind === LINK_FLAP_KIND && o.enabled !== false);
+    let linkDrops: Map<string, number> | null = null;
+    if (flapSet) {
+        const drops = await OPS.alertScanLinkDrops(CONFIG.linkFlapWindowMin);
+        if (drops.ok) linkDrops = new Map(drops.rows.map((r) => [r.code, r.n]));
+        else console.warn(`[scan] the link record is unreadable (${drops.reason}) - link flapping is frozen this scan`);
+    }
+    // HOW MUCH A DEVICE LOGS (alerts/lograte.ts): the lines each device's
+    // address sent over the rule's window, read only while some level is
+    // set - it ships with none. Caught as well as checked, like the service
+    // checks below: the counts are slice 74's table, and code that arrives
+    // before its schema must cost this one rule its evidence (null freezes
+    // it), never the alerting beside it.
+    const rateSet = cfg.logRate != null
+        || (cfg.overrides ?? []).some((o) => o.kind === LOG_RATE_KIND && o.enabled !== false);
+    let logLines: Map<string, number> | null = null;
+    if (rateSet) {
+        try {
+            const rates = await OPS.alertScanLogRates(logRateWindow(CONFIG.logRateWindowMin));
+            if (rates.ok) logLines = new Map(rates.rows.map((r) => [r.host, windowLines(r.whole, r.oldest, r.sec)]));
+            else console.warn(`[scan] the log counts are unreadable (${rates.reason}) - log rate is frozen this scan`);
+        } catch (err) {
+            console.warn(`[scan] log rate is frozen this scan: ${(err as Error).message}`
+                + ' - if the table is missing, the schema is behind the code: re-run the installer');
+        }
+    }
     const sensors = await OPS.alertScanSensors();
     if (!sensors.ok) throw new Error(`lane refused the sensor view (${sensors.reason})`);
+    // A WATCHED SENSOR WITH NO READING (alerts/noreading.ts): each one's
+    // count of answered polls in a row without one. Only the sensors above
+    // 0 come back - none in the steady state - and the rest are 0 by not
+    // being there. Read apart from the sensor view and caught as well as
+    // checked, like the log counts above: the count is slice 76's column,
+    // and code that arrives before its schema must cost this one rule its
+    // evidence (null freezes it), never the sensor thresholds beside it.
+    let blankPolls: Map<string, { polls: number | null; pollS: number }> | null = null;
+    try {
+        const blank = await OPS.alertScanBlankSensors();
+        // A count nothing is keeping current is not read (null): its
+        // device has not been polled within three intervals.
+        if (blank.ok) blankPolls = new Map(blank.rows.map((r) => [r.code, { polls: r.current ? r.polls : null, pollS: r.poll_interval_s }]));
+        else console.warn(`[scan] the sensors' blank-poll counts are unreadable (${blank.reason}) - no-reading is frozen this scan`);
+    } catch (err) {
+        console.warn(`[scan] no-reading is frozen this scan: ${(err as Error).message}`
+            + ' - if the column is missing, the schema is behind the code: re-run the installer');
+    }
     // SERVICE CHECKS (slice 58), caught like group alerts below and for the
     // same reason: an optional feature's read must never cost the alerting
     // it sits beside - code that arrives before its schema would otherwise
@@ -386,6 +456,9 @@ export async function scanTick(now = new Date()): Promise<ScanResult> {
             rebootAgeS: d.reboot_age_s, rebootUpBeforeS: d.reboot_up_before_s, rebootPlanned: d.reboot_planned,
             changeAgeS: d.change_age_s, changeText: d.change_text, changePlanned: d.change_planned,
             pingLossPct: d.ping_loss_pct,
+            // An address with no row sent nothing; a read that failed is not
+            // the same as nothing.
+            logLines: logLines === null ? null : logLines.get(d.host) ?? 0,
         })),
         // THE GHOST GATE (src/alerts/ghosts.ts): a row whose went-quiet
         // stamp outlived the horizon leaves the doc entirely, so its
@@ -403,6 +476,11 @@ export async function scanTick(now = new Date()): Promise<ScanResult> {
             adminStatus: statusWord(i.fresh ? i.admin_status : null),
             operStatus: statusWord(i.fresh ? i.lv_status : null),
             speedBps: i.speed_bps,
+            // The speed alert's three (alerts/speeddrop.ts). Its state is the
+            // operStatus above, which a stale port reads as unknown.
+            advSpeedBps: i.adv_speed_bps,
+            speedOverridden: i.speed_overridden === true,
+            speedWasBps: i.speed_was_bps,
             // Stale rates are not readings: null freezes the rule rather than
             // testifying that the traffic stopped.
             inBps: i.fresh ? i.lv_v0 : null,
@@ -411,6 +489,9 @@ export async function scanTick(now = new Date()): Promise<ScanResult> {
             outErrorsPerSec: i.fresh ? i.lv_v3 : null,
             inDiscardsPerSec: i.fresh ? i.lv_v4 : null,
             outDiscardsPerSec: i.fresh ? i.lv_v5 : null,
+            // A port with no row had no drop; a stale port's record has
+            // stopped, which is not the same as none.
+            linkDrops: linkDrops === null || !i.fresh || i.code === null ? null : linkDrops.get(i.code) ?? 0,
         })),
         // THE METRICS ARRAY, FED AT LAST. AlertCanvas's engine has carried
         // metric thresholds since slice 6 - the kinds, the levels, the
@@ -433,6 +514,10 @@ export async function scanTick(now = new Date()): Promise<ScanResult> {
             value: s.fresh ? s.value : null,
             unit: s.unit,
             display: s.name,
+            // A sensor with no row in the blank read has a reading: 0. A
+            // read that failed is not the same as 0.
+            blankPolls: blankPolls === null ? null : blankPolls.has(s.code) ? blankPolls.get(s.code)?.polls ?? null : 0,
+            pollS: blankPolls?.get(s.code)?.pollS ?? null,
         })),
         services,
     };
@@ -448,6 +533,18 @@ export async function scanTick(now = new Date()): Promise<ScanResult> {
     // PING LOSS ON AN OUTSIDE TARGET (slice 68), off unless turned on: its
     // loss over the alert's window, read with the roster (alerts/pingloss.ts).
     conditions.push(...pingLossConditions(doc, cfg, CONFIG.pingLossAlertPct, CONFIG.pingLossAlertMin));
+    // LINK FLAPPING, off until a level is set: each port's drops over the
+    // window, read above (alerts/linkflap.ts).
+    conditions.push(...linkFlapConditions(doc, cfg, CONFIG.linkFlapWindowMin));
+    // A PORT UP SLOWER THAN IT WAS, off until turned on for a port: read
+    // with the interfaces above (alerts/speeddrop.ts).
+    conditions.push(...speedDropConditions(doc, cfg));
+    // HOW MUCH A DEVICE LOGS, off until a level is set: each device's lines
+    // over the window, read above (alerts/lograte.ts).
+    conditions.push(...logRateConditions(doc, cfg, logRateWindow(CONFIG.logRateWindowMin)));
+    // A WATCHED SENSOR WITH NO READING, on by default: the count read above
+    // against an hour of its device answering (alerts/noreading.ts).
+    conditions.push(...noReadingConditions(doc, cfg, CONFIG.noReadingAlertMin));
 
     // The watchdog rides the same machinery as every real alert: raised by
     // the counters, cleared by the counters, visible in history. Severity

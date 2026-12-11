@@ -37,8 +37,9 @@ import { copyMessages, closeAll, OPS, type MessageRow } from '../store/index.ts'
 import { parse } from '../syslog/parse.ts';
 import {
     compileRule, matchMessage, eventLabel, PENDING_EVENTS_MAX,
-    type CompiledRule, type PendingEvent, type EventRule,
+    type CompiledRule, type EventRule,
 } from '../alerts/events.ts';
+import { makeEventWriter } from './event-writer.ts';
 import { socketStats, systemStats, describeRcvbuf, PROC_AVAILABLE } from '../net/udpstats.ts';
 import type { IngestStats } from './protocol.ts';
 import { makeFlushGate, failureBackoffMs, shouldLogFailure } from './flush-gate.ts';
@@ -46,6 +47,7 @@ import { renderTrap, renderValue, deviceForAddress, hostForMessage, keptVarbinds
 import { guardTrapReceiver, logSafe, type TrapDrop } from '../syslog/trap-guard.ts';
 import { copyIsolating, isDataError } from './copy-isolate.ts';
 import { decodePet, petSyslogSeverity } from '../syslog/pet.ts';
+import { LogCounter, MinuteCloser, countRows, ceilMinute, type CloseIo } from '../syslog/logcounts.ts';
 import { safeLogArgs } from '../logsafe.ts';
 
 const FLUSH_MS = 300;
@@ -137,7 +139,10 @@ function log(...args: unknown[]): void {
 const trapsRefused: Record<TrapDrop | 'error', number> = { v3: 0, malformed: 0, ack: 0, error: 0 };
 const TRAP_DROP_TEXT: Record<TrapDrop | 'error', string> = {
     v3: 'refused: SNMPv3 is not accepted',
-    malformed: 'dropped: the SNMP library could not handle it',
+    // Two ways here since 2026-11-28: a datagram that is not plainly a v1
+    // or v2c message never reaches the library (trap-guard.ts), and one
+    // that does can still be more than the library handles.
+    malformed: 'dropped: not a v1 or v2c message, or one the SNMP library could not handle',
     ack: 'Inform acknowledgement could not be encoded (the trap itself was kept)',
     error: 'error',
 };
@@ -181,9 +186,7 @@ installSafetyNet({ thread: 'ingest', onRejection: () => { asyncErrors++; } });
 // count - and the heartbeat instrument that owns this thread is the check
 // that the price stays paid (the plan's done-when says measure, not assume).
 let compiledEventRules: CompiledRule[] = [];
-let pendingEvents = new Map<string, PendingEvent>();
 let eventMatches = 0;
-let eventUpserts = 0;
 let eventRuleErrors = 0;
 let lastRulesSignature = '';
 
@@ -244,11 +247,17 @@ async function reloadEventRules(): Promise<void> {
             severity: row.severity as EventRule['severity'],
             scopeDevices: row.scope_devices,
         };
-        const c = compileRule(rule);
+        // `stored`: a rule the newest refusal would turn away is armed all
+        // the same, with its reason carried (events.ts compileRule says why).
+        const c = compileRule(rule, { stored: true });
         // A broken rule must not break the others - and it cannot arrive by
         // the API, which compile-checks at create. This catches rows edited
         // by hand in SQL, and says so rather than silently thinning the set.
         if (!c.ok) { broken += 1; log(`event rule "${row.name}" refused: ${c.detail}`); continue; }
+        if (c.compiled.warning !== undefined) {
+            log(`ALARM event rule "${row.name}" is armed, and one crafted line could hold this thread for seconds: `
+                + `${c.compiled.warning.slice(0, 200)} [it would be refused if written today - rewrite it]`);
+        }
         // A rule disarmed for blowing the budget stays disarmed while its
         // pattern is unchanged. Editing it is the operator saying "I fixed
         // it", and is the only thing that rearms it short of a restart.
@@ -260,6 +269,11 @@ async function reloadEventRules(): Promise<void> {
         }
         compiled.push(c.compiled);
     }
+    // A disarmed rule that has since been DELETED is disarmed no longer: the
+    // loop above only meets rules that still exist, so its id stayed in the
+    // set and the count stayed one too high until a restart.
+    const living = new Set(res.rows.map((r) => r.id));
+    for (const id of [...disarmedRuleIds.keys()]) if (!living.has(id)) disarmedRuleIds.delete(id);
     eventRuleErrors = broken;
     eventRulesDisarmed = disarmedRuleIds.size;
     compiledEventRules = compiled;
@@ -267,38 +281,155 @@ async function reloadEventRules(): Promise<void> {
     log(`event rules armed: ${compiled.length}${broken > 0 ? ` (${broken} refused)` : ''}`);
 }
 
-/** Drain this flush's accumulated matches: ONE statement per flush however
- *  many messages matched. On refusal the pending map is merged back rather
- *  than dropped - the next flush retries, and a flood that outlives a lane
- *  hiccup still folds to one row per key. */
-async function flushEvents(): Promise<void> {
-    if (pendingEvents.size === 0) return;
-    const batch = pendingEvents;
-    pendingEvents = new Map();
-    const items = [...batch.values()];
-    const res = await OPS.upsertEventAlerts(
-        items.map((p) => p.alertKey),
-        items.map((p) => p.severity),
-        items.map((p) => p.host),
-        items.map((p) => eventLabel(p)),
-        items.map((p) => p.count),
-        items.map((p) => p.lastTs),
-        CONFIG.eventAlertHostsMax,
-    );
-    if (!res.ok) {
-        for (const [k, p] of batch) {
-            const cur = pendingEvents.get(k);
-            if (cur === undefined) pendingEvents.set(k, p);
-            else { cur.count += p.count; if (p.lastTs > cur.lastTs) cur.lastTs = p.lastTs; }
+/** The accumulated matches and their way to the table: ONE statement per
+ *  flush however many messages matched, and a batch the database would not
+ *  take - refused OR thrown - put back for the next (event-writer.ts). It
+ *  used to be merged back on a refusal only: a write that threw, which is
+ *  what a database that is away does, lost the batch. */
+const eventWriter = makeEventWriter({
+    upsert: async (items) => {
+        const res = await OPS.upsertEventAlerts(
+            items.map((p) => p.alertKey),
+            items.map((p) => p.severity),
+            items.map((p) => p.host),
+            items.map((p) => eventLabel(p)),
+            items.map((p) => p.count),
+            items.map((p) => p.lastTs),
+            CONFIG.eventAlertHostsMax,
+        );
+        return res.ok ? { ok: true } : { ok: false, reason: res.reason };
+    },
+    max: PENDING_EVENTS_MAX,
+    log: (line) => log(line),
+    describe: (p) => `rule "${p.ruleName}", host ${p.host.slice(0, 80)}`,
+});
+
+// --- how much each sender logs (sql/slice74.sql) ---------------------------------
+//
+// Two jobs, both off the per-line path except for one map increment:
+//
+//   RECEIVED: every line adds one to its sender's minute in logCounter
+//   (enqueue, below), and flushLogCounts writes the map out in one statement
+//   every LOG_COUNT_FLUSH_MS - nothing when no line came, merged back when
+//   the database refuses, as pending rule matches are.
+//
+//   STORED: closeLogCounts settles the stored count of the minutes that can
+//   no longer change, and moves the mark that says how far that has got.
+//   This worker is the one place that can know a minute is closed, because
+//   it is the only writer and it holds every line not yet written. The
+//   closer (MinuteCloser, src/syslog/logcounts.ts) is told of each line
+//   received, each line a COPY committed and each write left in doubt;
+//   ordinarily it writes what it holds and reads nothing, and around a
+//   restart, or where a write's outcome is in doubt, it counts the table.
+//
+//   The two meet at a close: it raises a minute's received count to its
+//   stored one (a line in the table was certainly received), so every
+//   received count of that minute is written first (closeIo.settleReceived)
+//   - or the ones still waiting here would be added on top of the raise.
+const logCounter = new LogCounter(CONFIG.logCountSendersMax);
+/** The closing of minutes: what is held of the lines written, what is in
+ *  doubt, the mark, and what a tick does (src/syslog/logcounts.ts). */
+const closer = new MinuteCloser(CONFIG.logCountSendersMax, Date.now());
+let countFailStreak = 0;
+
+function countFailed(what: string): void {
+    countFailStreak++;
+    if (shouldLogFailure(countFailStreak)) log(`ALARM log counts: ${what} - attempt ${countFailStreak}; the counts wait and are retried`);
+}
+function countSucceeded(): void {
+    if (countFailStreak > 0) log(`log counts recovered after ${countFailStreak} failed attempt(s)`);
+    countFailStreak = 0;
+}
+
+/** The write of received counts in flight, if one is: a close waits for it. */
+let countFlush: Promise<void> | null = null;
+
+function flushLogCounts(): Promise<void> {
+    if (countFlush !== null) return countFlush;
+    if (logCounter.size === 0) return Promise.resolve();
+    countFlush = writeLogCounts().finally(() => { countFlush = null; });
+    return countFlush;
+}
+
+async function writeLogCounts(): Promise<void> {
+    const taken = logCounter.take();
+    try {
+        const rows = countRows(taken);
+        const res = await OPS.addLogCounts(rows.ips, rows.minutes, rows.counts);
+        if (!res.ok) {
+            logCounter.mergeBack(taken);
+            countFailed(`the write was refused (${res.reason})`);
+            return;
         }
+        countSucceeded();
+    } catch (err) {
+        // The database is the usual cause and the counts wait for it. A
+        // write refused on its CONTENT would be refused again for ever, so
+        // that one is let go, by name, rather than carried.
+        if (isDataError(err)) {
+            log(`ALARM log counts: the database refused ${taken.size} count row(s) on their content `
+                + `(${logSafe((err as Error).message).slice(0, 160)}) - dropped; the lines themselves are unaffected`);
+        } else {
+            logCounter.mergeBack(taken);
+            countFailed(`the write threw (${(err as Error).message})`);
+        }
+    }
+}
+
+const moved = (r: { ok: true; rows: Array<{ moved: number }> } | { ok: false }): 'moved' | 'elsewhere' | 'refused' =>
+    (!r.ok ? 'refused' : r.rows[0]?.moved === 1 ? 'moved' : 'elsewhere');
+
+const closeIo: CloseIo = {
+    now: () => Date.now(),
+    // The batch a COPY is carrying is older than anything still queued, and
+    // both are in receive order (a requeue goes back to the FRONT).
+    oldestWaitingMs: () => (inFlightBatch !== null && inFlightBatch.length > 0
+        ? (inFlightBatch[0] as MessageRow).ts.getTime()
+        : queue.length > 0 ? (queue[0] as MessageRow).ts.getTime() : null),
+    // Writes the first mark if this is the first start with counting.
+    readMark: async () => {
+        const made = await OPS.initLogCountState(new Date(ceilMinute(Date.now())));
+        if (!made.ok) return null;
+        const st = await OPS.logCountState();
+        return st.ok && st.rows[0] !== undefined ? st.rows[0].exact_through.getTime() : null;
+    },
+    scan: async (fromMs, toMs) => moved(await OPS.closeLogCounts(new Date(fromMs), new Date(toMs))),
+    held: async (fromMs, toMs, rows) => moved(
+        await OPS.closeLogCountsHeld(new Date(fromMs), new Date(toMs), rows.ips, rows.minutes, rows.counts)),
+    recount: async (fromMs, toMs) => (await OPS.recountLogCounts(new Date(fromMs), new Date(toMs))).ok,
+    // What a write in flight is carrying first, then whatever of those
+    // minutes has been counted since it began. A write that fails puts its
+    // counts back, so "nothing left for those minutes" is the whole answer.
+    settleReceived: async (upToMs) => {
+        if (countFlush !== null) await countFlush;
+        if (logCounter.hasBefore(upToMs)) await flushLogCounts();
+        return countFlush === null && !logCounter.hasBefore(upToMs);
+    },
+};
+
+async function closeLogCounts(): Promise<void> {
+    let r: Awaited<ReturnType<MinuteCloser['tick']>>;
+    try {
+        r = await closer.tick(closeIo);
+    } catch (err) {
+        countFailed(`closing minutes threw (${(err as Error).message})`);
         return;
     }
-    eventUpserts += items.length;
+    if (r.outcome === 'closed-held' || r.outcome === 'closed-scan') countSucceeded();
+    else if (r.outcome === 'refused' || r.outcome === 'recount-refused') countFailed('closing minutes was refused');
+    else if (r.outcome === 'threw') countFailed(`closing minutes threw (${r.detail ?? '?'}); the mark is read again`);
+    else if (r.outcome === 'elsewhere') log('log counts: the mark was not where this worker left it; reading it again');
 }
 
 // --- queue -------------------------------------------------------------------
 
 function enqueue(row: MessageRow): void {
+    // Counted FIRST, before the queue can shed: a line the store dropped in
+    // a flood was still sent, and how much a device is sending is the point.
+    const rowMs = row.ts.getTime();
+    logCounter.add(row.sourceIp, rowMs);
+    closer.noteReceived(rowMs);
+
     if (queue.length >= QUEUE_MAX) {
         queue.splice(0, DROP_BATCH);
         shed += DROP_BATCH;
@@ -311,7 +442,7 @@ function enqueue(row: MessageRow): void {
     // not unmatch: a message the queue dropped still happened, and an alert
     // raised by a line the storage lost is the alert WORKING during a flood.
     if (compiledEventRules.length > 0) {
-        eventMatches += matchMessage(compiledEventRules, pendingEvents, {
+        eventMatches += matchMessage(compiledEventRules, eventWriter.pending(), {
             msg: row.msg ?? '', host: row.host,
             // Both null only if a parse produced neither hostname nor source
             // address, which the socket paths cannot do - but the key must
@@ -371,6 +502,10 @@ async function flush(): Promise<void> {
                 // halves until what cannot be stored is a single row, and only
                 // that row is dropped. copyIsolating never throws.
                 const iso = await copyIsolating(batch, copyForIsolation);
+                // Which of these rows were written is the isolation's
+                // business, not the counter's: their minutes are counted
+                // from the table (slice 74).
+                closer.noteDoubt((batch[0] as MessageRow).ts.getTime(), (batch[batch.length - 1] as MessageRow).ts.getTime());
                 inFlightBatch = null;
                 written += iso.written;
                 rowsRefused += iso.dropped.length;
@@ -393,6 +528,9 @@ async function flush(): Promise<void> {
             nulsStripped += nuls;
 
             if (outcome.ok) {
+                // Committed: these lines are in the table, and are held as
+                // such until their minutes close (slice 74).
+                for (const r of batch) closer.noteWritten(r.sourceIp, r.ts.getTime());
                 inFlightBatch = null;
                 pushFlushMs(performance.now() - t0);
                 written += outcome.rowCount;
@@ -431,6 +569,14 @@ async function flush(): Promise<void> {
         // row queue, shedding applies backpressure and the counters say so.
         flushFailures++;
         if (inFlightBatch !== null) {
+            // A COPY that threw may have committed before the connection
+            // went: whether these rows are in the table is not known, and
+            // requeued they may be written twice. Their minutes are counted
+            // from the table (slice 74).
+            if (inFlightBatch.length > 0) {
+                closer.noteDoubt((inFlightBatch[0] as MessageRow).ts.getTime(),
+                    (inFlightBatch[inFlightBatch.length - 1] as MessageRow).ts.getTime());
+            }
             queue.unshift(...inFlightBatch);
             inFlightBatch = null;
         }
@@ -864,7 +1010,7 @@ function snapshot(): IngestStats {
         // actual rule row.
         disarmedRuleIds: [...disarmedRuleIds.keys()],
         eventMatches,
-        eventUpserts,
+        eventUpserts: eventWriter.counts().written,
         trapsRefused: { ...trapsRefused },
 
         // The kernel's: what never reached us at all. This is the number the
@@ -920,7 +1066,13 @@ setInterval(() => { reloadEventRules().catch(onAsyncError); }, 30_000).unref();
 // inside flush(): flush runs on rows-or-timeout for MESSAGES, and a quiet
 // network would otherwise strand a matched alert in memory until the next
 // unrelated datagram arrived.
-setInterval(() => { flushEvents().catch(onAsyncError); }, 1000).unref();
+setInterval(() => { eventWriter.flush().catch(onAsyncError); }, 1000).unref();
+// The counts by sender (slice 74): received every LOG_COUNT_FLUSH_MS, and the
+// closed minutes' stored counts a few times a minute. Neither sends a
+// statement when no line has come.
+setInterval(() => { flushLogCounts().catch(onAsyncError); }, CONFIG.logCountFlushMs).unref();
+setInterval(() => { closeLogCounts().catch(onAsyncError); }, 20_000).unref();
+closeLogCounts().catch(onAsyncError);
 
 const syslogSocket = bindSyslog();
 const trapReceiver = await bindTraps();
@@ -953,7 +1105,10 @@ parentPort?.on('message', async (msg: { type: string }) => {
     // at the messages the rule was written for, and it fails silently - no
     // error, no missed-match counter, just a rule that looks live and is not.
     if (msg.type === 'event-rules') {
-        await reloadEventRules();
+        // Caught here: a promise this handler returns is nobody's, and a
+        // reload that throws - the database away - would have surfaced as
+        // an unhandled rejection. The 30 s timer reloads again regardless.
+        await reloadEventRules().catch(onAsyncError);
         return;
     }
     if (msg.type === 'stats') {
@@ -969,22 +1124,39 @@ parentPort?.on('message', async (msg: { type: string }) => {
         running = false;
         syslogSocket.close();
         trapReceiver?.close();
-        await drain();
-        // Matched-but-not-yet-upserted event alerts get one last flush:
-        // drain() covers MESSAGES only, and the pending map can hold up to a
-        // second of ordinary accumulation - or, after an upsert refusal, an
-        // arbitrarily old merged-back backlog from a database outage, which
-        // is exactly the condition a SIGTERM tends to arrive during. A raise
-        // the operator was owed must not vanish on the way down; if it still
-        // cannot be written, name what is being abandoned rather than
-        // dropping it silently (2026-09-01 review).
-        await flushEvents();
-        if (pendingEvents.size > 0) {
-            log(`ALARM abandoning ${pendingEvents.size} pending event alert(s) at shutdown - `
-                + 'the upsert was refused and the process is exiting');
+        // NOTHING BELOW MAY KEEP THE WORKER FROM ITS EXIT. This handler is
+        // async and its promise is nobody's: a throw anywhere in it used to
+        // leave 'final' unposted and the exit uncalled, and main waited out
+        // its own deadline. The database being away is when a stop tends to
+        // come (a host going down takes both), so the way out is caught as a
+        // whole and says what it could not finish.
+        try {
+            await drain();
+            // Matched-but-not-yet-upserted event alerts get one last flush:
+            // drain() covers MESSAGES only, and the pending map can hold up
+            // to a second of ordinary accumulation - or, after failed
+            // upserts, a kept backlog from a database outage, which is
+            // exactly the condition a SIGTERM tends to arrive during. A raise
+            // the operator was owed must not vanish on the way down; if it
+            // still cannot be written, name what is being abandoned rather
+            // than dropping it silently (2026-09-01 review).
+            await eventWriter.drain();
+            if (eventWriter.size() > 0) {
+                log(`ALARM abandoning ${eventWriter.size()} pending event alert(s) at shutdown - `
+                    + 'the upsert failed and the process is exiting');
+            }
+            // The received counts of the last few seconds, the same way. The
+            // stored counts need nothing here: they are taken from the table,
+            // and the next start closes whatever this one left open.
+            await flushLogCounts();
+            if (logCounter.size > 0) {
+                log(`log counts: ${logCounter.size} sender-minute(s) of received counts were not written at shutdown`);
+            }
+        } catch (err) {
+            log(`ALARM the shutdown drain threw (${(err as Error).message}) - exiting with what was written`);
         }
         parentPort?.postMessage({ type: 'final', stats: snapshot() });
-        await closeAll();
+        await closeAll().catch(() => { /* the pools are going away with the process */ });
         hb.stop();
         process.exit(0);
     }

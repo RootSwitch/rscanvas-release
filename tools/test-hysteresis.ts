@@ -4,8 +4,8 @@
 //   node tools/test-hysteresis.ts
 
 import { step, type AlertRow, type MachineConfig } from '../src/alerts/machine.ts';
-import { insideClearBand, clearBandThreshold, CLEAR_BAND } from '../src/alerts/hysteresis.ts';
-import type { Condition, Severity } from '../src/alerts/rules.ts';
+import { insideClearBand, clearBandThreshold, clearLine, CLEAR_BAND, CLEAR_BELOW_PCT } from '../src/alerts/hysteresis.ts';
+import { levelSeverity, type Condition, type Levels, type Severity } from '../src/alerts/rules.ts';
 
 let pass = 0, fail = 0;
 const ok = (l: string): void => { pass++; console.log(`  ok   ${l}`); };
@@ -74,9 +74,12 @@ eq('if-discards has NO band, deliberately', insideClearBand('if-discards', 0.1, 
         temp: 2, cpu: 5, mem: 3, disk: 3, util: 5, 'if-util': 5, fan: 200, battery: 5,
         // Slice 65: a sensor's rise over its week, judged against its gate.
         'temp-change': 1,
+        // Link flapping: drops in the last hour (tools/test-linkflap.ts holds
+        // its band through the machine, and that none is never held).
+        'if-flap': 1,
     };
     const got = Object.fromEntries(Object.entries(CLEAR_BAND).sort());
-    eq('the band table is EXACTLY its nine decisions, no more and no fewer',
+    eq('the band table is EXACTLY its ten decisions, no more and no fewer',
         got, Object.fromEntries(Object.entries(want).sort()));
     // Kinds the rules emit that carry NO band, each on purpose:
     // device-down / if-down are booleans (a band over true/false is
@@ -86,6 +89,16 @@ eq('if-discards has NO band, deliberately', insideClearBand('if-discards', 0.1, 
     for (const kind of ['device-down', 'if-down', 'if-errors', 'if-discards', 'event', 'temp-room']) {
         eq(`${kind} is a deliberate zero`, insideClearBand(kind, 1, 2), false);
     }
+    // THE OTHER TABLE: a band that is a SHARE of the line crossed, for a
+    // kind whose line may be 40 or 40,000 (a device's log lines - tools/
+    // test-lograte.ts holds it through the machine). Pinned the same way,
+    // and a kind is in one table or the other, never both.
+    eq('the share table is EXACTLY its one decision', { ...CLEAR_BELOW_PCT }, { 'log-rate': 80 });
+    eq('no kind has both an amount and a share', Object.keys(CLEAR_BELOW_PCT).filter((k) => k in CLEAR_BAND), []);
+    eq('raised at 500 it is held at 400 - four fifths - and clears at 399',
+        [insideClearBand('log-rate', 400, 500), insideClearBand('log-rate', 399, 500)], [true, false]);
+    eq('the share moves with the line: at 40 it is held at 32 and clears at 31',
+        [insideClearBand('log-rate', 32, 40), insideClearBand('log-rate', 31, 40)], [true, false]);
 }
 
 console.log('\nthe mini PC replay - 45.85 / 44.85 / 45.85 / 44.85 ..., the shape that cleared five times:');
@@ -168,6 +181,108 @@ console.log('\na rule loosened mid-incident (alerts-F3, the stale-band wedge):')
 eq('lower-is-bad takes the lower line (a battery floor loosened from 30 to 20)',
     [clearBandThreshold('battery', 30, 20), clearBandThreshold('cpu', 30, 45), clearBandThreshold('cpu', null, 45), clearBandThreshold('cpu', 30, null)],
     [20, 45, 45, 30]);
+
+// THE LINE A PAGE SAYS IS THE MACHINE'S (2026-11-24). An alert's page says
+// where its alert clears and whether its reading is held (clearLine). Both
+// are held here against the machine itself, reading by reading: an incident
+// is raised at the levels it fired under, then one reading is put to it
+// under today's levels, and what the machine does with that reading - breach,
+// hold, or count it toward the clear - is what the line has to have said.
+console.log('\nthe clear line a page says is the machine\'s:');
+{
+    eq('the operator\'s disk: 89.5% against warn 90 clears under 87 and is held',
+        clearLine('disk', 90, { warn: 90, crit: 95 }, 89.5),
+        { at: 87, side: 'under', why: 'band', band: 3, pct: null, atZero: false, held: true });
+    eq('at 86.4% it is past the line', clearLine('disk', 90, { warn: 90, crit: 95 }, 86.4)?.held, false);
+    eq('a critical incident clears under the warn level, which is nearer than its own band',
+        clearLine('disk', 95, { warn: 90, crit: 95 }, 91),
+        { at: 90, side: 'under', why: 'level', band: null, pct: null, atZero: false, held: false });
+    eq('a kind with no band: the line is the level', clearLine('if-errors', 1, { warn: 1, crit: 10 }, 0.4),
+        { at: 1, side: 'under', why: 'level', band: null, pct: null, atZero: false, held: false });
+    eq('a share of the level: 1,000 lines clears under 800', clearLine('log-rate', 1000, { warn: 1000, crit: 1500 }, 900),
+        { at: 800, side: 'under', why: 'share', band: null, pct: 80, atZero: false, held: true });
+    eq('low is bad: a battery at warn 50 clears over 55', clearLine('battery', 50, { warn: 50, crit: 20 }, 52),
+        { at: 55, side: 'over', why: 'band', band: 5, pct: null, atZero: false, held: true });
+    eq('a count at a level of one clears at none', clearLine('if-flap', 1, { warn: 1, crit: 2 }, 0),
+        { at: 0, side: 'under', why: 'band', band: 1, pct: null, atZero: true, held: false });
+    eq('a count at a level of three clears under two', clearLine('if-flap', 3, { warn: 3, crit: 6 }, 2),
+        { at: 2, side: 'under', why: 'band', band: 1, pct: null, atZero: false, held: true });
+    eq('a critical line close over the warn one: its band reaches under the warn level, and is the line',
+        clearLine('disk', 92, { warn: 90, crit: 92 }, 89.5),
+        { at: 89, side: 'under', why: 'band', band: 3, pct: null, atZero: false, held: true });
+    eq('a band that stops just over the warn level leaves the warn level the line',
+        clearLine('disk', 93.4, { warn: 90, crit: 93.4 }, 89.5),
+        { at: 90, side: 'under', why: 'level', band: null, pct: null, atZero: false, held: false });
+    eq('no level today, no line', clearLine('disk', 90, { warn: null, crit: null }, 80), null);
+    eq('a crit level alone is the line', clearLine('temp', 80, { warn: null, crit: 80 }, 79)?.at, 78);
+
+    // Reading by reading, through the machine.
+    interface Case { name: string; kind: string; fired: Levels; now: Levels; raiseAt: number; grid: number[] }
+    const span = (from: number, to: number, by: number): number[] => {
+        const out: number[] = [];
+        for (let v = from; v <= to + 1e-9; v += by) out.push(Math.round(v * 100) / 100);
+        return out;
+    };
+    const cases: Case[] = [
+        { name: 'disk, warn', kind: 'disk', fired: { warn: 90, crit: 95 }, now: { warn: 90, crit: 95 }, raiseAt: 92, grid: span(80, 100, 0.5) },
+        { name: 'disk, critical', kind: 'disk', fired: { warn: 90, crit: 95 }, now: { warn: 90, crit: 95 }, raiseAt: 99, grid: span(80, 100, 0.5) },
+        // A critical line close over the warn one: the band under it reaches
+        // past the warn level (92 - 3 = 89), or stops just short of it
+        // (93.4 - 3 = 90.4, where the warn level at 90 is the line). A
+        // planted defect that took the band's edge whenever it was near the
+        // level passed every grid before these two were here.
+        { name: 'disk, critical, its band reaching under the warn level', kind: 'disk', fired: { warn: 90, crit: 92 }, now: { warn: 90, crit: 92 }, raiseAt: 95, grid: span(84, 96, 0.1) },
+        { name: 'disk, critical, its band stopping just over the warn level', kind: 'disk', fired: { warn: 90, crit: 93.4 }, now: { warn: 90, crit: 93.4 }, raiseAt: 95, grid: span(84, 96, 0.1) },
+        { name: 'temp, warn', kind: 'temp', fired: { warn: 45, crit: 55 }, now: { warn: 45, crit: 55 }, raiseAt: 46, grid: span(38, 58, 0.5) },
+        { name: 'cpu, loosened since from 30 to 45', kind: 'cpu', fired: { warn: 30, crit: 90 }, now: { warn: 45, crit: 90 }, raiseAt: 32, grid: span(20, 60, 1) },
+        { name: 'cpu, tightened since from 80 to 60', kind: 'cpu', fired: { warn: 80, crit: 95 }, now: { warn: 60, crit: 95 }, raiseAt: 85, grid: span(50, 100, 1) },
+        { name: 'mem, a crit level alone', kind: 'mem', fired: { warn: null, crit: 90 }, now: { warn: null, crit: 90 }, raiseAt: 95, grid: span(80, 100, 0.5) },
+        { name: 'util (a gauge)', kind: 'util', fired: { warn: 80, crit: 95 }, now: { warn: 80, crit: 95 }, raiseAt: 85, grid: span(70, 100, 1) },
+        { name: 'if-util', kind: 'if-util', fired: { warn: 80, crit: 95 }, now: { warn: 80, crit: 95 }, raiseAt: 85, grid: span(70, 100, 1) },
+        { name: 'fan', kind: 'fan', fired: { warn: 5000, crit: 6000 }, now: { warn: 5000, crit: 6000 }, raiseAt: 5200, grid: span(4600, 5300, 50) },
+        { name: 'if-errors, no band', kind: 'if-errors', fired: { warn: 1, crit: 10 }, now: { warn: 1, crit: 10 }, raiseAt: 2, grid: span(0, 3, 0.25) },
+        { name: 'if-discards, no band', kind: 'if-discards', fired: { warn: 5, crit: 50 }, now: { warn: 5, crit: 50 }, raiseAt: 7, grid: span(0, 8, 0.5) },
+        { name: 'battery, low is bad', kind: 'battery', fired: { warn: 50, crit: 20 }, now: { warn: 50, crit: 20 }, raiseAt: 45, grid: span(40, 62, 0.5) },
+        { name: 'battery, critical', kind: 'battery', fired: { warn: 50, crit: 20 }, now: { warn: 50, crit: 20 }, raiseAt: 10, grid: span(5, 62, 0.5) },
+        { name: 'a certificate, low is bad and no band', kind: 'svc-cert', fired: { warn: 14, crit: 3 }, now: { warn: 14, crit: 3 }, raiseAt: 10, grid: span(0, 20, 1) },
+        { name: 'link flapping at one', kind: 'if-flap', fired: { warn: 1, crit: 2 }, now: { warn: 1, crit: 2 }, raiseAt: 1, grid: span(0, 4, 1) },
+        { name: 'link flapping at three', kind: 'if-flap', fired: { warn: 3, crit: 6 }, now: { warn: 3, crit: 6 }, raiseAt: 4, grid: span(0, 8, 1) },
+        { name: 'log rate, a share', kind: 'log-rate', fired: { warn: 1000, crit: 1500 }, now: { warn: 1000, crit: 1500 }, raiseAt: 1200, grid: span(600, 1600, 50) },
+        { name: 'log rate, raised then lowered to 500', kind: 'log-rate', fired: { warn: 1000, crit: 1500 }, now: { warn: 500, crit: 1500 }, raiseAt: 1200, grid: span(300, 1100, 50) },
+    ];
+    for (const c of cases) {
+        const cond = (v: number, levels: Levels): Condition => {
+            const [severity, threshold] = levelSeverity(c.kind, v, levels);
+            return { key: `k:${c.kind}`, severity, frozen: false, kind: c.kind, host: 'node-4', code: 'NODE4X', label: 'node-4 x', value: v, threshold, unit: '' };
+        };
+        // The incident, raised under the levels it fired at.
+        const raised = run([cond(c.raiseAt, c.fired), cond(c.raiseAt, c.fired)]);
+        const row = raised.row as AlertRow;
+        let wrong = 0; let held = 0; let toward = 0; let breach = 0; let said: unknown = null;
+        for (const v of c.grid) {
+            const next = cond(v, c.now);
+            const r = step(row, next, CFG, tick(5));
+            const did = next.severity !== null ? 'breach'
+                : r.action === 'update' && r.row.state === 'clearing' ? 'toward' : 'held';
+            const line = clearLine(c.kind, row.threshold, c.now, v);
+            if (line === null) { wrong++; continue; }
+            said = { at: line.at, side: line.side, why: line.why };
+            const past = (line.side === 'under' ? v < line.at : v > line.at) || (line.atZero && v <= 0);
+            const says = next.severity !== null ? 'breach' : line.held ? 'held' : past ? 'toward' : 'NEITHER';
+            // A breaching reading is never called held, and is never past the line.
+            if (next.severity !== null && (line.held || past)) wrong++;
+            if (says !== did) wrong++;
+            if (did === 'held') held++; else if (did === 'toward') toward++; else breach++;
+        }
+        const label = `${c.name}: the line ${JSON.stringify(said)} is the machine's on every one of ${c.grid.length} readings`
+            + ` (${breach} breach, ${held} held, ${toward} toward the clear)`;
+        if (wrong === 0 && toward > 0 && breach > 0) ok(label); else bad(`${label} - ${wrong} disagree`);
+    }
+    // The grids are not all of one outcome: a band kind must show a held
+    // reading somewhere, and a kind with none must show none.
+    eq('a kind with no band holds nothing: errors at 0.75 against 1 counts toward the clear',
+        clearLine('if-errors', 1, { warn: 1, crit: 10 }, 0.75)?.held, false);
+}
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

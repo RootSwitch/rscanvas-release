@@ -89,23 +89,28 @@ DO_ROTATE=0
 RAW_DAYS=""
 MSG_DAYS=""
 
+# A flag that takes a value must be given one: `--db` as the last word.
+need() { [ $# -ge 2 ] || { echo "$1 needs a value: $1 <value>" >&2; exit 2; }; }
+
 while [ $# -gt 0 ]; do
     case "$1" in
         --check)       DO_CHECK=1 ;;
         --uninstall)   DO_UNINSTALL=1 ;;
         --purge)       DO_PURGE=1 ;;
         --rotate-db-passwords) DO_ROTATE=1 ;;
-        --db)          DB_NAME="$2"; SET_DB=1; shift ;;
-        --dir)         APP_DIR="$2"; SET_DIR=1; shift ;;
-        --user)        SVC_USER="$2"; SET_USER=1; shift ;;
-        --http-port)   HTTP_PORT="$2"; SET_HTTP=1; shift ;;
+        # A flag that takes a value, given as the last word, used to end the
+        # script with bash's own "$2: unbound variable" (need, just above).
+        --db)          need "$@"; DB_NAME="$2"; SET_DB=1; shift ;;
+        --dir)         need "$@"; APP_DIR="$2"; SET_DIR=1; shift ;;
+        --user)        need "$@"; SVC_USER="$2"; SET_USER=1; shift ;;
+        --http-port)   need "$@"; HTTP_PORT="$2"; SET_HTTP=1; shift ;;
         --high-ports)  SYSLOG_PORT=5514; TRAP_PORT=15162; SET_PORTS=1 ;;
-        --raw-days)    RAW_DAYS="$2"; shift ;;
-        --message-days) MSG_DAYS="$2"; shift ;;
+        --raw-days)    need "$@"; RAW_DAYS="$2"; shift ;;
+        --message-days) need "$@"; MSG_DAYS="$2"; shift ;;
         --no-service)  DO_SERVICE=0 ;;
         --tls)         DO_TLS=1 ;;
-        --tls-cert)    DO_TLS=1; TLS_CERT_SRC="$2"; shift ;;
-        --tls-key)     DO_TLS=1; TLS_KEY_SRC="$2"; shift ;;
+        --tls-cert)    need "$@"; DO_TLS=1; TLS_CERT_SRC="$2"; shift ;;
+        --tls-key)     need "$@"; DO_TLS=1; TLS_KEY_SRC="$2"; shift ;;
         --yes|-y)      ASSUME_YES=1 ;;
         # Up to the first paragraph that is not usage, found by its heading
         # rather than a line number that every new flag used to invalidate.
@@ -316,6 +321,28 @@ fi
 if [ "$SET_DIR" = 0 ] && [ -f /etc/systemd/system/rscanvas.service ]; then
     s="$(sed -n 's/^WorkingDirectory=//p' /etc/systemd/system/rscanvas.service | head -1)"
     if [[ "$s" =~ ^/[A-Za-z0-9._/-]+$ ]] && [ "$s" != "$APP_DIR" ]; then APP_DIR="$s"; KEPT+=" directory $s,"; fi
+fi
+
+# ----- the shapes of what was typed, before a check uses any of it -----------
+#
+# (2026-11-28, an outside review.) The flags are checked "before anything
+# changes" further down - which is after --check, because a check changes
+# nothing. But a check does hand --db to SQL run as the database's own
+# superuser, as typed. Only root runs this script, with its own argument, so
+# no boundary was crossed; a check must still not be the one path where a
+# value reaches SQL unread. The shapes are held here for every mode; what an
+# existing account or directory may be is still decided below.
+if [ "$SET_DB" = 1 ] && ! [[ "$DB_NAME" =~ ^[A-Za-z_][A-Za-z0-9_]{0,62}$ ]]; then
+    die "--db $DB_NAME: a database name here is 1 to 63 letters, digits and underscores, not starting with a digit"
+fi
+if [ "$SET_USER" = 1 ] && ! [[ "$SVC_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    die "--user $SVC_USER: an account name here is 1 to 32 lower-case letters, digits, _ and -"
+fi
+if [ "$SET_HTTP" = 1 ] && ! { [[ "$HTTP_PORT" =~ ^[0-9]{1,5}$ ]] && [ "$HTTP_PORT" -ge 1 ] && [ "$HTTP_PORT" -le 65535 ]; }; then
+    die "--http-port takes a port from 1 to 65535, got: $HTTP_PORT"
+fi
+if [ "$SET_DIR" = 1 ] && ! [[ "$APP_DIR" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+    die "--dir $APP_DIR: a directory here is an absolute path of letters, digits, dot, dash, underscore and slashes"
 fi
 
 # ----- --check: read the box, change nothing --------------------------------

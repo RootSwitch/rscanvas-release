@@ -6,6 +6,7 @@
 
 import type http from 'node:http';
 import { isIP } from 'node:net';
+import { mappedIpv4 } from '../net/addr.ts';
 import zlib from 'node:zlib';
 import { authorize, type Action, type Principal, type Resource } from '../auth/authorize.ts';
 
@@ -107,8 +108,42 @@ export const BODY_CAP_DOC = 4_000_000;
  * pins a browser to https for a year against a deployment that may not serve
  * it, which turns a header into an outage.
  */
+/** host[:port] - a bracketed IPv6 literal or an RFC 3986 reg-name/IPv4. The
+ *  shape a Host header must have before anything is built from it: the web
+ *  server refuses one that is not this, and so does the redirect beside it. */
+export const HOST_SHAPE = /^(\[[0-9A-Fa-f:.]+\]|(?:[A-Za-z0-9._~!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+)(:[0-9]{1,5})?$/;
+
+/**
+ * A count asked for in a query, as a whole number from 1 to `max`; what is
+ * not a number at all is `def`. `Number(x)` alone let "abc" through as NaN
+ * and 1.5 as itself, and both reached a LIMIT as an error from the database.
+ */
+export function clampCount(raw: string | null, def: number, max: number): number {
+    const n = raw === null || raw.trim() === '' ? NaN : Number(raw);
+    if (!Number.isFinite(n)) return def;
+    return Math.min(Math.max(1, Math.trunc(n)), max);
+}
+
+/**
+ * A database error that is the REQUEST'S fault, as the status and words to
+ * answer it with, or null. An id is digits, and digits past what a bigint
+ * holds reached a `::bigint` cast in a query or a body and came back as
+ * "internal error" - the path's segments were already checked for it, and a
+ * query's or a body's were not. Such an id names nothing.
+ */
+export function clientFault(err: unknown): { status: number; detail: string } | null {
+    const e = err as { code?: unknown; message?: unknown } | null;
+    if (e?.code === '22003' && typeof e.message === 'string' && /out of range for type bigint/.test(e.message)) {
+        return { status: 404, detail: 'no such id' };
+    }
+    return null;
+}
+
 export function securityHeaders(tls: boolean): Record<string, string> {
     return {
+        // On every reply these headers ride: the pages, the scripts, the
+        // metrics. Only the JSON replies carried it.
+        'x-content-type-options': 'nosniff',
         'content-security-policy': [
             "default-src 'none'",
             "script-src 'self'",
@@ -334,9 +369,14 @@ export function crossSiteRefusal(req: http.IncomingMessage): string | null {
 /** Postgres inet rejects a bare IPv6 scope or "unknown"; store null instead. */
 export function inetOrNull(ip: string): string | null {
     if (!ip || ip === 'unknown') return null;
-    // Node reports IPv4-mapped IPv6 for dual-stack listeners.
-    const unmapped = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
-    return unmapped.includes('%') ? null : unmapped;
+    // Node reports IPv4-mapped IPv6 for dual-stack listeners. Read by its
+    // bytes (net/addr.ts): this took seven characters off anything that
+    // began `::ffff:`, and `::ffff:7f00:1` - the same loopback address,
+    // spelled in hex - became `7f00:1`, which the audit's and the sessions'
+    // inet column refused, and the request with it.
+    const v4 = mappedIpv4(ip);
+    if (v4 !== null) return v4;
+    return ip.includes('%') || isIP(ip) === 0 ? null : ip;
 }
 
 /**

@@ -401,6 +401,71 @@
             </div>
         </div>
 
+        <!-- THE ALERTS REPORT (IDEAS-2026-10-15 item 5's companion report,
+             IDEAS-2026-11-12): every alert raised over a period, noisiest
+             first, by alert, device or kind - how often it raised, whether
+             its raise was sent or a maintenance window held it, what it
+             cost in messages, how long it lasts, and whether it keeps the
+             same time of day. The arithmetic every check-in did by hand. -->
+        <div class="panel" data-section="reports" id="alerts-report-panel">
+            <h2>Alerts report</h2>
+            <div class="row">
+                <span class="pair"><label for="alrep-group" class="small">show</label>
+                <select id="alrep-group">
+                    <option value="alert" selected>every alert</option>
+                    <option value="device">by device</option>
+                    <option value="kind">by kind</option>
+                </select></span>
+                <span class="pair"><label for="alrep-period" class="small">period</label>
+                <select id="alrep-period">
+                    <option value="last-7">last 7 days</option>
+                    <option value="last-30" selected>last 30 days</option>
+                    <option value="this-month">this month so far</option>
+                    <option value="last-month">last month</option>
+                    <option value="custom">from ... to ...</option>
+                </select></span>
+                <input type="date" id="alrep-from" class="hidden">
+                <input type="date" id="alrep-to" class="hidden">
+                <button type="button" id="alrep-run" class="btn-primary">Show report</button>
+                <a id="alrep-csv" class="btn hidden" download>Download CSV</a>
+                <span id="alrep-msg" class="muted small"></span>
+            </div>
+            <div class="muted small">Alerts raised in the period, noisiest first; "held" raised and cleared inside a maintenance window, and nobody was told.<span class="more-text">Every alert that raised in the period, counted where it raised. Sent: its raise was delivered - with no notification channel set nothing is, and every alert reads as not sent. Held: it raised and cleared inside a maintenance window and nobody was told - recorded when it happens, so a window cancelled afterwards still held what it held; an alert from before that was recorded is judged by the windows on record now. Messages are every notification delivered for it, raises and clears alike. To clear is the usual time from raise to clear. Same time is the most nights it raised inside one 40-minute stretch of the clock, shown from three nights and marked when it is five or more and at least half the days it raised on - an alert like that may want a repeating window, or already has one.</span></div>
+            <div id="alrep-totals" class="small"></div>
+            <div class="table-scroll">
+                <table class="list compact hidden" id="alrep-table">
+                    <thead><tr></tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
+        <!-- THE HARDWARE REPORT (slice 78, PATH-TO-BETA2 item 7): what every
+             device is - model, serial number, what it runs - one row a
+             device, as it is known now. The agent's values, or the ones
+             typed on a device's page, which win and are marked. Everyone
+             signed in reads it; the CSV, which holds every serial number,
+             is operator and up, and each export is an audit row. -->
+        <div class="panel" data-section="reports" id="hw-report-panel">
+            <h2>Hardware report</h2>
+            <div class="row">
+                <span class="pair"><label for="hw-filter" class="small">filter</label>
+                <input type="text" id="hw-filter" placeholder="a name, a model, a location, part of a serial"
+                       autocomplete="off" maxlength="200" size="36"></span>
+                <button type="button" id="hw-run" class="btn-primary">Show report</button>
+                <a id="hw-csv" class="btn" data-can="hardware.export" download>Download CSV</a>
+                <span id="hw-msg" class="muted small"></span>
+            </div>
+            <div class="muted small">Every device with its model, its serial number and what it runs, as known now.<span class="more-text">A model and a serial come from the device's own agent where it gives them - a vendor's own tree, or ENTITY-MIB's chassis rows, a stack's members joined in one cell - read daily and after a restart. Hosts, firewalls and anything only pinged usually give neither: type them on the device's page (Modify), and a typed value wins here and is marked "typed". Blank means not known. Modules, power supplies and optics are not listed. The CSV adds where each value came from and the agent's own beside a typed one; taking it is recorded.</span></div>
+            <div id="hw-totals" class="small"></div>
+            <div class="table-scroll">
+                <table class="list compact hidden" id="hw-table">
+                    <thead><tr></tr></thead>
+                    <tbody></tbody>
+                </table>
+            </div>
+        </div>
+
         <div class="panel" data-section="search">
             <h2>Search</h2>
             <form id="search-form" class="row">
@@ -459,6 +524,14 @@
             </div>
             <div id="grammar-help" class="hints hidden"></div>
             <div id="search-msg" class="allquiet hidden"></div>
+            <!-- WHEN THE LINES CAME (2026-11-12, operator; SLICE-LOG-RATE-PLAN
+                 step 1): the search's own count, by time, as bars. A click
+                 or a drag across them narrows the window to that time. -->
+            <div id="log-bars" class="log-bars hidden"></div>
+            <div class="row hidden" id="log-bars-row">
+                <span id="log-bars-note" class="muted small"></span>
+                <button type="button" id="log-bars-back" class="hidden">back to the wider window</button>
+            </div>
             <div id="search-hints" class="hints hidden"></div>
             <div class="row hidden" id="export-row">
                 <button id="export-btn">Export these results to CSV</button>
@@ -535,6 +608,15 @@
                      for this here first. Shown by renderAlertDetail only for an
                      admin, on an alert with a per-entity rule to suspend. -->
                 <button type="button" id="alert-mute" class="hidden"></button>
+                <!-- From the alert to its rule (2026-11-24, the operator: "I'm
+                     not entirely sure where the advisor stuff would be"). It
+                     is under the level forms on the device's page, and
+                     nothing here led there. Opens that page with this
+                     alert's own rule form open - its level, and what that
+                     level would have done over its history. Shown by
+                     renderAlertDetail to a role that can write rules, on a
+                     kind that has a form, cleared or not. -->
+                <button type="button" id="alert-rule" class="hidden"></button>
                 <span id="alert-mute-msg" class="muted small"></span>
             </div>
             <!-- Acknowledge (slice 62): "I am on this", with an optional note.
@@ -549,6 +631,38 @@
                 <span id="alert-ack-msg" class="muted small"></span>
             </form>
             <div id="alert-facts" class="hints"></div>
+            <!-- THE SAME TIME, NIGHT AFTER NIGHT (2026-11-22): what this
+                 alert's raises over the last week say, and - once it has
+                 kept its time on five of the last seven nights - a repeating
+                 maintenance window on its device, filled in for whoever may
+                 make one. Static markup, shown and filled by
+                 renderAlertDetail: the page's refresh re-renders the facts
+                 every few seconds and must not wipe a time somebody is
+                 correcting. Hidden by that function, not by data-can, which
+                 would fight the per-alert toggle over the same class. -->
+            <div id="alert-pattern" class="hints hidden"></div>
+            <form id="alert-window-form" class="row hidden">
+                <span class="pair"><label for="alert-window-days">repeating window on <span id="alert-window-device"></span></label>
+                <select id="alert-window-days">
+                    <option value="1,2,3,4,5,6,7">every day</option>
+                    <option value="1,2,3,4,5">weekdays</option>
+                    <option value="6,7">weekends</option>
+                    <option value="1">Mondays</option>
+                    <option value="2">Tuesdays</option>
+                    <option value="3">Wednesdays</option>
+                    <option value="4">Thursdays</option>
+                    <option value="5">Fridays</option>
+                    <option value="6">Saturdays</option>
+                    <option value="7">Sundays</option>
+                </select></span>
+                <span class="pair"><label for="alert-window-at">at</label>
+                <input type="time" id="alert-window-at" value="03:00"></span>
+                <span class="pair"><label for="alert-window-min">for</label>
+                <input type="number" id="alert-window-min" value="10" min="1" max="720"></span> minutes
+                <input type="text" id="alert-window-note" placeholder="optional note" maxlength="500">
+                <button type="submit" id="alert-window-go">Add repeating window</button>
+            </form>
+            <div id="alert-window-msg" class="muted small"></div>
             <!-- The note sits BELOW the heading, not inside it: h3 is
                  uppercased by the stylesheet, and a sentence swept up into
                  that runs straight on from the title as one shouted line. -->
@@ -917,6 +1031,18 @@
                 <button type="submit">Save notes</button>
                 <span id="notes-msg" class="muted small"></span>
             </form>
+            <!-- Slice 78: a model and a serial number typed by hand, for the
+                 devices whose agent names neither - hosts, modems, anything
+                 only pinged. A typed value wins on every page and is marked
+                 as typed; blank puts the agent's own back. The notes' right. -->
+            <form id="hardware-form" class="row" data-can="device.group">
+                <span class="pair"><label for="dev-model">model</label>
+                <input type="text" id="dev-model" autocomplete="off" maxlength="80" size="28"></span>
+                <span class="pair"><label for="dev-serial">serial</label>
+                <input type="text" id="dev-serial" autocomplete="off" maxlength="80" size="28"></span>
+                <button type="submit">Save model and serial</button>
+                <span id="hardware-msg" class="muted small"></span>
+            </form>
             <h3 class="edit-group" data-can="device.group">Grouping</h3>
             <form id="grouping-form" class="row" data-can="device.group">
                 <span class="pair"><label for="dev-location">location</label>
@@ -1017,11 +1143,12 @@
                 <span id="restart-msg" class="small"></span>
             </div>
             <!-- Change alerts (slice 66): restart alerts' twin, off by default.
-                 Every change to the OS, hardware or boot firmware is on the
-                 timeline either way; this is whether one raises. -->
+                 Every change to the OS, hardware, boot firmware or serial
+                 number is on the timeline either way; this is whether one
+                 raises. -->
             <div class="row" data-can="alertrule.write">
                 <label class="small"><input type="checkbox" id="dev-change-alerts"> change alerts</label>
-                <span class="muted small">a warn when its OS, hardware model or boot firmware changes<span class="more-text">Open for 30 minutes and cleared without an email. Never for a change inside a maintenance window, or for a transient device. Every change is on its timeline either way.</span></span>
+                <span class="muted small">a warn when its OS, hardware model, boot firmware or serial number changes<span class="more-text">Open for 30 minutes and cleared without an email. Never for a change inside a maintenance window, or for a transient device. Every change is on its timeline either way.</span></span>
                 <button type="button" id="dev-change-fleet"></button>
                 <span id="change-msg" class="small"></span>
             </div>
@@ -1034,6 +1161,30 @@
                 <button type="button" id="dev-pingloss-fleet"></button>
                 <span id="pingloss-msg" class="small"></span>
             </div>
+            <!-- Log rate alert (SLICE-LOG-RATE-PLAN step 3): a level, and none
+                 shipped - how many lines is too many is the device's
+                 owner's to say. Set here for this device or for every
+                 device; the Log lines section below says what applies, and
+                 the Thresholds list shows the row. -->
+            <form class="row" id="dev-lograte-form" data-can="alertrule.write">
+                <span class="small">log rate alert</span>
+                <span class="pair"><label for="dev-lograte-warn" class="small">warn at</label>
+                <input type="number" id="dev-lograte-warn" min="1" step="1" inputmode="numeric" class="lograte-level"></span>
+                <span class="pair"><label for="dev-lograte-crit" class="small">crit at</label>
+                <input type="number" id="dev-lograte-crit" min="1" step="1" inputmode="numeric" class="lograte-level"></span>
+                <span id="dev-lograte-explain" class="muted small"></span>
+                <select id="dev-lograte-scope" aria-label="where the level applies">
+                    <option value="device">this device</option>
+                    <option value="fleet">every device</option>
+                </select>
+                <button type="submit">Set</button>
+                <button type="button" id="dev-lograte-off" class="hidden"></button>
+                <span id="lograte-msg" class="small"></span>
+            </form>
+            <!-- What a level would have done over this device's own lines
+                 (the threshold advisor): asked for when the form is first
+                 touched, not by the page opening. -->
+            <div id="dev-lograte-advice" class="th-advice muted small hidden"></div>
             <!-- Change from normal (slice 65): on by default for temperatures
                  whose names say they follow the room. Off here takes this
                  device's out; each card includes or excludes one sensor. -->
@@ -1092,6 +1243,21 @@
                  one time axis; the page never says one caused another. Shows
                  the newest few and unfolds, so a busy month does not push the
                  cards below off the screen. -->
+            <!-- HOW MUCH IT LOGS (2026-11-12, operator; SLICE-LOG-RATE-PLAN
+                 step 2): the lines received from this device's address,
+                 counted as they arrive - the last five minutes as a number,
+                 the last 24 hours as bars, each a way into the Logs page at
+                 that time. Not shown for a device that sent nothing in the
+                 day: most never log, and a section saying so on every page
+                 would be noise. Step 3 adds the level that governs it, in
+                 words, when there is one - and then the section shows
+                 whether or not the device has logged today. -->
+            <div id="device-logcount" class="hidden">
+                <h3>Log lines <span id="device-logcount-sub" class="muted small"></span></h3>
+                <div id="device-logbars" class="log-bars"></div>
+                <div id="device-logcount-note" class="muted small"></div>
+                <div id="device-lograte-line" class="small hidden"></div>
+            </div>
             <div id="device-timeline-wrap">
                 <!-- "N events in the last 24 hours" (2026-10-16, operator):
                      not all of it is alerts, and the count belongs to the
@@ -1143,6 +1309,14 @@
                     <button type="button" id="svc-add" class="small" data-can="check.write">+ Add check</button>
                 </div>
                 <div id="service-cards" class="cards svc-cards"></div>
+                <!-- A CHECK'S ALERTS (2026-11-22): which of its rules raise and
+                     at what level - response time, certificate days, a voice
+                     test's loss, jitter and MOS, a bandwidth test's rate -
+                     with what those levels would have done over its runs.
+                     Opened from a card's actions and built by script; outside
+                     the cards for the reason the form below is, so the page's
+                     refresh cannot wipe a half-typed level. -->
+                <div id="svc-rules" class="svc-form hidden"></div>
                 <div id="svc-form" class="svc-form hidden">
                     <div class="form-grid">
                         <span class="pair"><label for="svc-kind">check</label>
@@ -1308,6 +1482,10 @@
                 <table class="list" id="entities">
                     <thead><tr>
                         <th>interface</th><th>description</th><th class="num">speed</th><th>state</th>
+                        <!-- Slice 72: when the port last changed state, by its
+                             agent's own account (ifLastChange), and the
+                             bounces the last day recorded. -->
+                        <th title="when the port last changed state, as its agent tells it - and the bounces recorded in the last 24 hours">last change</th>
                         <th class="num">in</th><th class="num">out</th>
                         <th class="num">errors/s</th><th class="num">discards/s</th>
                         <th>last reading</th>
@@ -1395,6 +1573,90 @@
                 <button type="submit">Stand policy</button>
                 <span id="policy-msg" class="muted small"></span>
             </form>
+        </div>
+        <!-- WHO IS TOLD (SLICE-NOTIFY-ROUTING-PLAN.md, 2026-11-11). The
+             operator, 2026-10-31: "the only place notification paths appear
+             is in the environment variable." WHO is told is edited here:
+             everyone's list, and routes that give a location, an application
+             or the outside services their own. HOW a message leaves the box
+             - the relay, its login, the ntfy server and token - stays in the
+             environment with every secret, shown read-only beside a test
+             button. Admins only (notify.read): the lists are people's
+             addresses. -->
+        <div class="panel hidden" data-section="system" id="notify-panel" data-can="notify.read">
+            <h2>Notifications <span id="notify-sub" class="muted"></span></h2>
+            <p class="muted small">Who is told when an alert is sent: everyone, and routes for a location or an application.<span class="more-text">Every alert goes to everyone unless a route says otherwise. A route gives one location, one application or the outside services its own addresses or ntfy topic, told as well as everyone or instead of everyone, and from warn up or crit only. An alert in two routed groups is told to both, in one email with each address once. An alert in no group - the collector watchdog among them - always goes to everyone. Maintenance windows and policies still decide whether an alert is told at all; routes decide only to whom. How messages leave - the mail relay, the ntfy server, the syslog target, and every password - is set in the environment and only shown here.</span></p>
+            <h3>Channels</h3>
+            <table class="list" id="notify-channels">
+                <thead><tr><th>channel</th><th></th><th>how it leaves (set in the environment)</th><th></th></tr></thead>
+                <tbody></tbody>
+            </table>
+            <div id="notify-channels-msg" class="muted small"></div>
+            <h3>Everyone</h3>
+            <form id="notify-everyone-form" class="row" data-can="notify.write">
+                <textarea id="notify-everyone-emails" rows="2" class="grow" spellcheck="false" autocomplete="off"
+                          placeholder="addresses - a comma, a space or a new line between" aria-label="everyone's addresses"></textarea>
+                <input type="text" id="notify-everyone-topic" placeholder="ntfy topic (optional)" maxlength="64"
+                       autocomplete="off" aria-label="everyone's ntfy topic">
+                <button type="submit">Save</button>
+                <span id="notify-everyone-msg" class="muted small"></span>
+            </form>
+            <h3>Routes</h3>
+            <table class="list hidden" id="notify-routes">
+                <thead><tr><th>route</th><th>group</th><th>told</th><th>hears</th><th>addresses</th><th>ntfy topic</th><th></th></tr></thead>
+                <tbody></tbody>
+            </table>
+            <div id="no-notify-routes" class="muted small">none - every alert goes to everyone</div>
+            <form id="notify-route-form" class="row" data-can="notify.write">
+                <input type="text" id="notify-route-name" placeholder="route name" maxlength="80" autocomplete="off">
+                <select id="notify-route-scope" aria-label="what the route is for">
+                    <option value="application">application</option>
+                    <option value="location">location</option>
+                    <option value="outside">outside services</option>
+                </select>
+                <input type="text" id="notify-route-target" placeholder="which one" autocomplete="off" maxlength="120"
+                       list="notify-route-targets">
+                <datalist id="notify-route-targets"></datalist>
+                <textarea id="notify-route-emails" rows="1" class="grow" spellcheck="false" autocomplete="off"
+                          placeholder="addresses - a comma, a space or a new line between" aria-label="the route's addresses"></textarea>
+                <input type="text" id="notify-route-topic" placeholder="ntfy topic (optional)" maxlength="64" autocomplete="off">
+                <select id="notify-route-mode" aria-label="as well as everyone, or instead">
+                    <option value="also">as well as everyone</option>
+                    <option value="instead">instead of everyone</option>
+                </select>
+                <select id="notify-route-sev" aria-label="which severities it hears">
+                    <option value="warn">warn and crit</option>
+                    <option value="crit">crit only</option>
+                </select>
+                <input type="text" id="notify-route-note" placeholder="optional note" maxlength="500">
+                <button type="submit" id="notify-route-save">Add route</button>
+                <button type="button" id="notify-route-cancel" class="hidden">Cancel</button>
+                <span id="notify-route-msg" class="muted small"></span>
+            </form>
+            <h3>Who is told about</h3>
+            <form id="notify-who-form" class="row">
+                <input type="text" id="notify-who-device" placeholder="a device" autocomplete="off" maxlength="120"
+                       list="notify-who-devices">
+                <datalist id="notify-who-devices"></datalist>
+                <button type="submit">Show</button>
+                <span id="notify-who-msg" class="muted small"></span>
+            </form>
+            <div id="notify-who" class="small"></div>
+            <h3>Daily summary <span id="summary-sub" class="muted"></span></h3>
+            <p class="muted small">One email a day, to its own list: what is open, what raised since the last one, and how RSCanvas itself is.<span class="more-text">It is off, with nobody on its list, until an address is saved here and it is turned on. It is sent at the time set, in the time zone shown, and covers the time since the last one - so the night just ended is in it. A day with nothing to say is sent too: a morning without it means the monitor or the mail relay is not well. Send one now sends the last 24 hours to its list, marked as sent by hand; Preview shows that message and sends nothing. The relay it leaves by is the one alerts use, set in the environment.</span></p>
+            <form id="summary-form" class="row" data-can="notify.write">
+                <label class="small"><input type="checkbox" id="summary-on"> send it</label>
+                <label class="small">at <input type="time" id="summary-at" required aria-label="the time of day it is sent"></label>
+                <span id="summary-tz" class="muted small"></span>
+                <textarea id="summary-emails" rows="1" class="grow" spellcheck="false" autocomplete="off"
+                          placeholder="its own addresses - a comma, a space or a new line between" aria-label="the daily summary's addresses"></textarea>
+                <button type="submit">Save</button>
+                <button type="button" id="summary-preview" title="show what Send one now would send - nothing is sent">Preview</button>
+                <button type="button" id="summary-send" title="send one to its list now: the last 24 hours, marked as sent by hand">Send one now</button>
+                <span id="summary-msg" class="muted small"></span>
+            </form>
+            <div id="summary-state" class="small"></div>
+            <div id="summary-text" class="notes-text mail-text small hidden"></div>
         </div>
         <!-- MY ACCOUNT (2026-09-25, operator): every role may change its own
              password (user.setPasswordOwn), and the page never offered it

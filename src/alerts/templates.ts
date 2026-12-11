@@ -107,11 +107,65 @@ function detailFor(alert: Alert): string {
     if (alert.kind === 'fan-stopped') {
         return 'reading 0 - the fan has stopped turning, or its speed sensor has stopped reporting it';
     }
+    // A watched sensor with no reading (alerts/noreading.ts): the value is
+    // minutes of its device answering without one. Said as what is known -
+    // the device answers, this reading is not being had - and what to do,
+    // because the remedy is one button and not an obvious one.
+    // The label ends "not reading", and a message joins the two, so this
+    // starts with what the label has not said.
+    if (alert.kind === 'no-reading') {
+        return (alert.value != null && alert.value > 0
+            ? `it has given nothing for ${alert.value} min while its device answers`
+            : 'it has given nothing while its device answers')
+            + ', so none of its alerts can be judged until it reads again.'
+            + " Rediscover on the device's page re-pins a sensor the agent renumbered"
+            + ' and stops watching one it no longer serves';
+    }
     // Slice 68: an outside target losing pings. It still answers - all lost
     // is device-down - so the news is the path to it, not the target.
     if (alert.kind === 'ping-loss') {
         return `${alert.value ?? '?'}% of its pings lost${alert.threshold != null ? ` (warn at ${alert.threshold}%)` : ''}`
             + ' - the path to it is congested or failing, though it still answers';
+    }
+    // Link flapping (alerts/linkflap.ts): the value is a count of drops, and
+    // its unit is the window. "At least": an interface keeps only the time
+    // of its last change, so several between two polls are recorded as one.
+    if (alert.kind === 'if-flap') {
+        const n = alert.value;
+        return n != null
+            ? `the link dropped at least ${n} time${n === 1 ? '' : 's'}${unit || ' in the last hour'}`
+              + (alert.threshold != null ? ` (it raises at ${alert.threshold})` : '')
+              + ' - each a bounce between two polls, or a drop a poll saw'
+            : 'the link has been dropping repeatedly';
+    }
+    // A port up slower than it was (alerts/speeddrop.ts): the value is the
+    // speed it advertises now and the level the speed it fell from, both in
+    // megabits a second. The label ends "speed", and a message joins the
+    // two, so this starts with the number.
+    //
+    // IT SAYS NOTHING OF UTILIZATION, and did until the lab's first line
+    // (2026-11-22): a port that reports the lower speed and then carries
+    // more than it has that speed marked untrusted and its utilization
+    // suspended (collector/speedtrust.ts), and "judged against the lower
+    // speed" would have been untrue in every message about it. The alert
+    // goes by what the port reports; so do its words.
+    if (alert.kind === 'if-speed') {
+        const words = linkSpeedWords;
+        return alert.value != null && alert.threshold != null
+            ? `${words(alert.value)}, where it was ${words(alert.threshold)} - the link came up slower than it was:`
+              + ' a cable, a module or the far end'
+            : 'the link is up slower than it was';
+    }
+    // How much a device logs (alerts/lograte.ts): the value is a count of
+    // lines received from its address, and its unit is the window. Said as
+    // what happened - "value 2847 (threshold 500)" would not say of what.
+    if (alert.kind === 'log-rate') {
+        const n = alert.value;
+        const count = (v: number): string => v.toLocaleString('en-US');
+        return n != null
+            ? `sent ${count(n)} log line${n === 1 ? '' : 's'}${unit || ' in the last 5 minutes'}`
+              + (alert.threshold != null ? ` - it raises at ${count(alert.threshold)}` : '')
+            : 'sending more log lines than its level';
     }
     if (alert.value != null && alert.threshold != null) {
         return `value ${alert.value}${unit} (threshold ${alert.threshold}${unit})`;
@@ -136,6 +190,12 @@ function detailFor(alert: Alert): string {
         case 'watchdog':    return 'a status feed is unavailable or stale';
         default:            return alert.value != null ? `value ${alert.value}${unit}` : 'state changed';
     }
+}
+
+/** A link's speed from megabits a second, as a person says it: "10 Gb/s",
+ *  "2.5 Gb/s", "100 Mb/s" (the speed alert's value and level). */
+export function linkSpeedWords(mb: number): string {
+    return mb >= 1000 ? `${Math.round(mb / 10) / 100} Gb/s` : `${mb} Mb/s`;
 }
 
 export function fmtDuration(sec: number | null | undefined): string {
@@ -178,11 +238,17 @@ export function varsFor(alert: Alert, event: AlertEvent): Record<string, string>
         // Recovered reading for clear messages; empty (not "--") when the alarm
         // had no numeric value, so a device-down clear reads cleanly. Binary
         // state alarms skip it too - "(now 0)" adds nothing.
-        reading: (alert.value == null || alert.kind === 'state' || alert.kind === 'temp-room')
+        // A sensor reading again has no minutes without one: "(now 0 min)" adds nothing.
+        reading: (alert.value == null || alert.kind === 'state' || alert.kind === 'temp-room'
+            || alert.kind === 'no-reading')
             ? ''
             // A rise, said as one (slice 65): "(now 0.4C)" would read as a temperature.
             : alert.kind === 'temp-change' ? ` (now ${alert.value >= 0 ? '+' : ''}${alert.value} C on its week)`
-                : ` (now ${alert.value}${alert.unit || ''})`,
+                // A count of lines, grouped as its raise said it (alerts/lograte.ts).
+                : alert.kind === 'log-rate' ? ` (now ${alert.value.toLocaleString('en-US')}${alert.unit || ''})`
+                    // A speed, said as one (alerts/speeddrop.ts): "(now 10000 Mb/s)" is not how anyone says 10 Gb/s.
+                    : alert.kind === 'if-speed' ? ` (now ${linkSpeedWords(alert.value)})`
+                        : ` (now ${alert.value}${alert.unit || ''})`,
     };
 }
 

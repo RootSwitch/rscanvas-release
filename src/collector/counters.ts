@@ -40,6 +40,36 @@
 export const WRAP32 = 1n << 32n;
 
 /**
+ * Does this poll need the 32-bit octet counters at all?
+ *
+ * The poll reads them only for an interface that answered NEITHER 64-bit
+ * counter (poll.ts, "THE 32-BIT FALLBACK": hasHc is the same test). Slice 28
+ * walked both 32-bit columns on every device, always, because the poll had
+ * no way to know before walking who would need them. It still has none -
+ * but it does not need to know BEFORE: the 64-bit walks of this same poll
+ * say it. So the 32-bit columns are a second, short round, asked only when
+ * some interface the agent lists came back with no 64-bit counter. A device
+ * whose every interface has them - most of any fleet - is spared two of the
+ * poll's walks; one with none, or some, is read exactly as before, a round
+ * later. Nothing is remembered between polls, so a firmware change that
+ * takes the 64-bit counters away, or brings them, is seen by the poll it
+ * happens on.
+ *
+ * `interfaces` is every index the agent listed (the ifType walk), not only
+ * the ones tracked: an interface someone tracks may be of any type, and
+ * asking for a superset costs a walk, where asking for too little would
+ * blank a port's traffic.
+ */
+export function needsOctets32(
+    interfaces: Iterable<string>, hcIn: { has: (idx: string) => boolean }, hcOut: { has: (idx: string) => boolean },
+): boolean {
+    for (const idx of interfaces) {
+        if (!hcIn.has(idx) && !hcOut.has(idx)) return true;
+    }
+    return false;
+}
+
+/**
  * Octets per second from two Counter32 readings, wrap-adjusted and clamped
  * against the interface's own speed claim (override outranks advertised,
  * as everywhere). speedBps null means no claim - the structural bound

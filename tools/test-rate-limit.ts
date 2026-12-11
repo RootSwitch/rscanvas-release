@@ -14,6 +14,7 @@
 import {
     loginAllowed, recordLoginFailure, recordLoginSuccess, rateLimitState,
     beginLoginAttempt, endLoginAttempt, lockoutMs, addressKey, accountKey, type LoginAttempt,
+    abandonLoginAttempt, judgeLoginAttempt,
 } from '../src/auth/index.ts';
 
 let pass = 0;
@@ -96,6 +97,78 @@ console.log('\nthe race, the reset and the account (review F8):');
     else bad('two /64s shared a key');
     if (addressKey('::ffff:203.0.113.5') === addressKey('203.0.113.5')) ok('an IPv4-mapped address is its IPv4 address');
     else bad('a mapped address was keyed apart from its IPv4 form');
+}
+
+// --- a sign-in the store could not judge is not a wrong password (2026-11-28) ---
+// (Before the cap section on purpose: that one leaves the map full of live
+// lockouts, and with the map full a NEW address or account never gathers
+// its five failures - the first pass of the eviction takes every entry
+// that is not locked yet, the other key of the pair among them. That is
+// the review's M3 on eviction, confirmed here by accident and not this
+// section's subject.)
+// checkLogin throws when the store refuses or is away, and both routes ended
+// the attempt as a failure: five tries during a database restart locked the
+// address and the account. Held through judgeLoginAttempt, as the routes ask.
+console.log('\na sign-in that could not be checked:');
+{
+    const away = async (): Promise<null> => { throw new Error('connect ECONNREFUSED 127.0.0.1:5432'); };
+    const wrong = async (): Promise<null> => null;
+    const right = async (): Promise<{ name: string }> => ({ name: 'alice' });
+    const ip = '203.0.113.77';
+
+    const tracked0 = rateLimitState().tracked;
+    let answers = 0;
+    for (let i = 0; i < 12; i++) {
+        const a = beginLoginAttempt(ip, 'alice');
+        if (a === null) break;
+        const j = await judgeLoginAttempt(a, away);
+        if (!j.asked && j.why.includes('ECONNREFUSED')) answers++;
+    }
+    if (answers === 12) ok('twelve tries while the store is away are each admitted and each answered "could not be asked"');
+    else bad('tries during an outage were refused or misread', `${answers} of 12`);
+    // Asked FIRST: reading a key tidies an empty entry away, and this is about what the abandon itself leaves.
+    if (rateLimitState().tracked === tracked0) ok('nothing is left tracked for them: the reservation went with the attempt');
+    else bad('abandoned attempts left entries behind', `${rateLimitState().tracked - tracked0} more`);
+    if (loginAllowed(addressKey(ip)) && loginAllowed(accountKey('alice'))) ok('and neither the address nor the account is locked - it used to take five');
+    else bad('an outage locked the address or the account');
+
+    // The limiter is what it was for a guess that WAS looked at.
+    for (let i = 0; i < 4; i++) await judgeLoginAttempt(beginLoginAttempt(ip, 'alice') as LoginAttempt, wrong);
+    const fifth = beginLoginAttempt(ip, 'alice');
+    if (fifth !== null) {
+        // An outage in the middle of somebody guessing neither counts nor forgives.
+        await judgeLoginAttempt(fifth, away);
+        if (loginAllowed(addressKey(ip))) ok('four wrong passwords and an outage: not locked, and the four still stand');
+        else bad('an unjudged attempt was counted as the fifth failure');
+        const sixth = beginLoginAttempt(ip, 'alice');
+        if (sixth !== null) await judgeLoginAttempt(sixth, wrong);
+        if (!loginAllowed(addressKey(ip)) && !loginAllowed(accountKey('alice'))) ok('the fifth wrong password locks both, as ever');
+        else bad('five wrong passwords did not lock');
+    } else {
+        bad('the fifth attempt was refused before five failures');
+    }
+
+    const ip2 = '203.0.113.78';
+    for (let i = 0; i < 3; i++) await judgeLoginAttempt(beginLoginAttempt(ip2, 'bob') as LoginAttempt, wrong);
+    const good = await judgeLoginAttempt(beginLoginAttempt(ip2, 'bob') as LoginAttempt, right);
+    if (good.asked && good.user?.name === 'alice') ok('a right password comes back as its user');
+    else bad('a judged success did not return the user');
+    // A success clears the account and never the address: one more wrong try is the address's fourth, not its first.
+    await judgeLoginAttempt(beginLoginAttempt(ip2, 'carol') as LoginAttempt, wrong);
+    await judgeLoginAttempt(beginLoginAttempt(ip2, 'carol') as LoginAttempt, wrong);
+    if (!loginAllowed(addressKey(ip2))) ok('and a success still clears the account only: the address locks at its fifth failure');
+    else bad('a success cleared the address');
+
+    // The reservation is released whichever way it ends: sixty unjudged attempts held at once, then abandoned.
+    const ip3 = '203.0.113.79';
+    const held: LoginAttempt[] = [];
+    for (let i = 0; i < 60; i++) { const a = beginLoginAttempt(ip3, `u${i}`); if (a) held.push(a); }
+    const admitted = held.length;
+    for (const a of held) abandonLoginAttempt(a);
+    const after = beginLoginAttempt(ip3, 'someone');
+    if (admitted > 0 && admitted < 60 && after !== null) ok(`the address admits only so many at once (${admitted}), and abandoning them frees it`);
+    else bad('abandoned attempts did not free their reservations', `admitted ${admitted}, next ${after === null ? 'refused' : 'admitted'}`);
+    if (after) abandonLoginAttempt(after);
 }
 
 // --- THE CAP, which is what this file exists for ------------------------------

@@ -100,6 +100,7 @@ Flags worth knowing:
 Then open `https://<box>:18080`, sign in as `admin` with the printed
 password, and change it. `docs/FIRST-HOUR.md` walks through the first hour
 from there: credentials, devices, alert channels, a wall and backups.
+Section 8 below is who is told about an alert, and how.
 
 **Retention is on.** Raw per-poll samples are kept 14 days and syslog and
 trap messages 30; the hourly rollup behind the charts, the Dashboard and the
@@ -442,6 +443,89 @@ section 3) until the database returns. Past that it drops the oldest and counts 
 space and PostgreSQL restarts by itself within 10 seconds: the installer
 gives its unit a restart policy for exactly this. Nothing else needs doing.
 Retention days (section 2) are how to stop it happening again.
+
+## 8. Who is told: channels and routes
+
+**How a message leaves is in the env file.** `/etc/rscanvas/rscanvas.env`,
+then `sudo systemctl restart rscanvas`:
+
+| channel | needs | optional |
+|---|---|---|
+| email | `ALERT_SMTP_HOST`, `ALERT_SMTP_FROM` | `ALERT_SMTP_PORT` (587), `ALERT_SMTP_MODE` (`starttls`, or `tls`, or `none` for a plain relay on your own network), `ALERT_SMTP_USER`, `ALERT_SMTP_PASSWORD` |
+| ntfy | `ALERT_NTFY_SERVER` | `ALERT_NTFY_TOKEN` |
+| syslog | `ALERT_SYSLOG_HOST` | `ALERT_SYSLOG_PORT` (514) |
+
+The relay's password and the ntfy token stay in that file. The page shows
+what is set and never either of them.
+
+**Who is told is on the page**: System, Notifications, for admins.
+
+- **Everyone** is where an alert goes unless a route says otherwise: a
+  list of addresses (up to 50), an ntfy topic, or both. `ALERT_SMTP_TO`
+  and `ALERT_NTFY_TOPIC` in the env file still work and still win. An
+  install that set them before this section existed keeps telling the
+  same people with nothing to do, and the page shows them greyed. To keep
+  a list on the page instead, take its line out of the env file, restart,
+  and type the list in.
+- **A route** tells one group's people about that group's alerts. The
+  group is a location or an application - the ones devices are given under
+  Modify - or "outside services", which is the one alert raised when
+  enough outside checks fail together. A route has addresses, an ntfy
+  topic of its own, or both, and two choices: its people are told *as well
+  as* everyone or *instead of* everyone, and they hear every alert or
+  *crit only*. A route's group has to name a device when the route is
+  saved; a misspelt one is refused, not kept to tell nobody.
+- An alert takes **every route that matches it**. A device in location
+  "Branch 2" and application "Network" is in both groups, and a route for
+  each hears its alerts. One route saying *instead* is enough to leave
+  everyone out. A crit-only route that says *instead* leaves the warns
+  with everyone.
+- **One email goes out per alert**, addressed To everybody it is for, and
+  **one ntfy post per topic**.
+- **What an alert's group is.** A device's alerts, its service checks'
+  included: its location and its application. A group alert (a location or
+  application with enough of it down, or outside services): that group. A
+  room-temperature alert: its location. An alert from a syslog or trap
+  rule: the device that sent the message, or - where the sender is not a
+  device you have added - the group the rule is limited to. An alert about
+  RSCanvas itself, such as the collector having stopped, has no group and
+  always goes to everyone.
+- **Syslog forwarding carries every alert**, whatever the routes say. It
+  is a record for a collector, not a person.
+- **Who is told is decided when the message is sent**, from the device's
+  groups and the routes as they are then. Move a device to another
+  application while its alert is open and the clear goes to the new
+  application's people; the old ones heard the raise and will not hear the
+  clear. A clear is told at every severity the alert reached, so a
+  crit-only route hears the clear of an alert that climbed to crit.
+- **Maintenance windows and notify policies come first.** An alert they
+  hold is sent to nobody, route or not; what is still open when a window
+  closes is sent then, to whoever it is for then.
+- **Test** beside a channel sends a test message to everyone on it; beside
+  a route, to that route alone. **Who is told about** takes a device and
+  answers with its groups, the routes that take it and the addresses and
+  topics that follow, at warn and at crit. The server works it out with
+  the same code that sends.
+- **The sending budget is per channel**, not per route: 60 messages at
+  once, then 60 a minute, for email as a whole and for each topic. Past
+  it, alerts wait and go out together once a minute - one message for each
+  set of people, so a held alert still reaches only its own.
+- **A topic that fails** - mistyped, or refused by the server - is tried
+  again on its own; the email that went is not sent twice. After three
+  failures in a row System, Health names the route. Turning the route off,
+  correcting it or removing it ends that.
+
+Turning a route off, or removing it, sends its group back to everyone from
+the next message. Every change here is in the audit log with who made it.
+
+**A daily summary** is at the foot of the same page, and is off until you
+turn it on: give it a time of day and its own addresses, tick *send it*,
+and save. One plain-text email a day then says what is open, which devices
+are not answering, how RSCanvas itself is, and what raised since the last
+one. It goes by the relay above, at that time in your browser's time zone,
+on quiet days as well - a morning without it is worth a look at the
+monitor. *Send one now* sends the last 24 hours to its list straight away;
+*Preview* shows that message and sends nothing.
 
 ## From source, for development
 

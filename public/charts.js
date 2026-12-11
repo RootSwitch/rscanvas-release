@@ -86,7 +86,9 @@ function niceMax(v) {
 
 function xTicks(from, to) {
     const range = to - from;
-    const steps = [300, 900, 1800, 3600, 7200, 14400, 43200, 86400,
+    // The steps under five minutes are for the Logs page's bars, whose
+    // window can be a single minute; a chart's hour never reaches them.
+    const steps = [10, 30, 60, 120, 300, 900, 1800, 3600, 7200, 14400, 43200, 86400,
         2 * 86400, 7 * 86400, 14 * 86400, 30 * 86400];
     const step = steps.find((s) => range / s <= 8) || 30 * 86400;
     const ticks = [];
@@ -220,7 +222,7 @@ export function render(container, opts) {
             class: 'chart-band-maint', x: x0, y: PAD.t, width: Math.max(1, x1 - x0), height: H - PAD.t - PAD.b,
         }), svg.firstChild);
     }
-    const MARKER_CLS = new Set(['restart', 'down', 'up', 'raise', 'clear']);
+    const MARKER_CLS = new Set(['restart', 'down', 'up', 'raise', 'clear', 'bounce']);
     const markers = (opts.markers || []).filter((m) => inside(m.t) && MARKER_CLS.has(m.cls));
     for (const m of markers) {
         const xx = x(m.t);
@@ -304,4 +306,171 @@ export function render(container, opts) {
         tip.style.top = '8px';
     });
     svg.addEventListener('mouseleave', hide);
+}
+
+// --- bars: a count over time -------------------------------------------------
+//
+// The Logs page's bars (SLICE-LOG-RATE-PLAN.md step 1): how many lines a
+// search matched, by time, from the count the search already ran. The
+// arithmetic is three pure functions held by tools/test-log-bars.ts; the
+// drawing is rects, built like everything else here.
+
+/**
+ * Each bar's true span in time and its count. The server cuts bars on the
+ * clock, so the first and last usually reach past the window searched; they
+ * are clipped to it here, and a bar is drawn as wide as the time it covers.
+ */
+export function barSpans(bars) {
+    const out = [];
+    const w = bars.sec * 1000;
+    for (let i = 0; i < bars.counts.length; i++) {
+        const t0 = Math.max(bars.startMs + i * w, bars.fromMs);
+        const t1 = Math.min(bars.startMs + (i + 1) * w, bars.toMs);
+        if (t1 > t0) out.push({ i, t0, t1, n: bars.counts[i] });
+    }
+    return out;
+}
+
+/** The index in `spans` of the bar holding instant `tMs`, or -1. */
+export function barAt(spans, tMs) {
+    for (let k = 0; k < spans.length; k++) if (tMs >= spans[k].t0 && tMs < spans[k].t1) return k;
+    return -1;
+}
+
+/** The window two bars (in either order) and everything between them cover. */
+export function barRange(spans, a, b) {
+    const lo = spans[Math.min(a, b)];
+    const hi = spans[Math.max(a, b)];
+    return lo && hi ? { fromMs: lo.t0, toMs: hi.t1 } : null;
+}
+
+/** "15 seconds", "5 minutes", "1 hour" - a bar's width in words. */
+export function barWidthWords(sec) {
+    if (sec % 86400 === 0) return sec === 86400 ? '1 day' : `${sec / 86400} days`;
+    if (sec % 3600 === 0) return sec === 3600 ? '1 hour' : `${sec / 3600} hours`;
+    if (sec % 60 === 0) return sec === 60 ? '1 minute' : `${sec / 60} minutes`;
+    return sec === 1 ? '1 second' : `${sec} seconds`;
+}
+
+const BARS_H = 120;
+
+/**
+ * Charts.renderBars(container, {
+ *   bars: { fromMs, toMs, startMs, sec, counts },
+ *   onPick(fromMs, toMs),   // a bar clicked, or a drag across several
+ * })
+ */
+export function renderBars(container, opts) {
+    const { bars } = opts;
+    container.replaceChildren();
+    const spans = barSpans(bars);
+    if (spans.length === 0) return;
+
+    const from = bars.fromMs / 1000;
+    const to = bars.toMs / 1000;
+    let max = 0;
+    for (const s of spans) if (s.n > max) max = s.n;
+    const yMax = niceMax(max);
+    const x = (ms) => PAD.l + ((ms / 1000 - from) / (to - from)) * (W - PAD.l - PAD.r);
+    const y = (v) => BARS_H - PAD.b - (v / yMax) * (BARS_H - PAD.t - PAD.b);
+
+    const svg = svgEl('svg', { class: 'chart-svg log-bars-svg', viewBox: `0 0 ${W} ${BARS_H}`, preserveAspectRatio: 'none' });
+    for (const v of [0, yMax / 2, yMax]) {
+        const yy = y(v);
+        svg.appendChild(svgEl('line', { class: 'chart-grid-line', x1: PAD.l, y1: yy, x2: W - PAD.r, y2: yy }));
+        // A whole count: half of an odd top would label a line "2.5".
+        if (Number.isInteger(v)) {
+            const label = svgEl('text', { class: 'chart-axis-label', x: PAD.l - 6, y: yy + 3, 'text-anchor': 'end' });
+            label.textContent = v.toLocaleString();
+            svg.appendChild(label);
+        }
+    }
+    const ticks = xTicks(from, to);
+    // Ticks closer than a minute are told apart by their seconds.
+    const bySecond = ticks.length > 1 && ticks[1] - ticks[0] < 60;
+    for (const t of ticks) {
+        const xx = x(t * 1000);
+        svg.appendChild(svgEl('line', { class: 'chart-grid-line', x1: xx, y1: PAD.t, x2: xx, y2: BARS_H - PAD.b }));
+        const label = svgEl('text', { class: 'chart-axis-label', x: xx, y: BARS_H - PAD.b + 14, 'text-anchor': 'middle' });
+        label.textContent = bySecond ? new Date(t * 1000).toTimeString().slice(0, 8) : fmtTime(t, to - from);
+        svg.appendChild(label);
+    }
+    for (const s of spans) {
+        if (s.n <= 0) continue;
+        const x0 = x(s.t0);
+        const x1 = x(s.t1);
+        // At least a pixel tall and a pixel wide: one line in a bar beside
+        // a burst of thousands must not round away to nothing.
+        const top = Math.min(y(s.n), BARS_H - PAD.b - 1);
+        svg.appendChild(svgEl('rect', {
+            class: 'log-bar', x: (x0 + 0.5).toFixed(1), y: top.toFixed(1),
+            width: Math.max(1, x1 - x0 - 1).toFixed(1), height: (BARS_H - PAD.b - top).toFixed(1),
+        }));
+    }
+    // The span under the pointer, and the span a drag has covered so far.
+    const mark = svgEl('rect', { class: 'log-bar-mark', x: -10, y: PAD.t, width: 0, height: BARS_H - PAD.t - PAD.b });
+    svg.appendChild(mark);
+    container.style.position = 'relative';
+    container.appendChild(svg);
+
+    const clock = (ms) => {
+        const d = new Date(ms);
+        const hm = d.toTimeString().slice(0, d.getSeconds() === 0 ? 5 : 8);
+        return to - from <= 26 * 3600 ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
+    };
+    const at = (ev) => {
+        const rect = svg.getBoundingClientRect();
+        const fx = ((ev.clientX - rect.left) / rect.width) * W;
+        if (fx < PAD.l || fx > W - PAD.r) return -1;
+        return barAt(spans, (from + ((fx - PAD.l) / (W - PAD.l - PAD.r)) * (to - from)) * 1000);
+    };
+    const showMark = (a, b) => {
+        const r = barRange(spans, a, b);
+        if (!r) return;
+        mark.setAttribute('x', x(r.fromMs).toFixed(1));
+        mark.setAttribute('width', Math.max(1, x(r.toMs) - x(r.fromMs)).toFixed(1));
+    };
+    let tip = null;
+    let dragFrom = -1;
+    const hide = () => {
+        mark.setAttribute('x', -10);
+        mark.setAttribute('width', 0);
+        if (tip) { tip.remove(); tip = null; }
+    };
+    svg.addEventListener('mousemove', (ev) => {
+        const k = at(ev);
+        if (k < 0) { if (dragFrom < 0) hide(); return; }
+        const a = dragFrom < 0 ? k : dragFrom;
+        showMark(a, k);
+        const r = barRange(spans, a, k);
+        let n = 0;
+        for (let j = Math.min(a, k); j <= Math.max(a, k); j++) n += spans[j].n;
+        if (!tip) {
+            tip = document.createElement('div');
+            tip.className = 'chart-tip';
+            container.appendChild(tip);
+        }
+        tip.textContent = `${clock(r.fromMs)} to ${clock(r.toMs)}: ${n.toLocaleString()} message${n === 1 ? '' : 's'}`;
+        const rect = svg.getBoundingClientRect();
+        tip.style.left = `${Math.min(ev.clientX - rect.left + 12, rect.width - tip.offsetWidth - 4)}px`;
+        tip.style.top = '4px';
+    });
+    svg.addEventListener('mousedown', (ev) => {
+        if (ev.button !== 0) return;
+        dragFrom = at(ev);
+        // A drag across the bars must not select the page's text.
+        if (dragFrom >= 0) ev.preventDefault();
+    });
+    svg.addEventListener('mouseup', (ev) => {
+        const a = dragFrom;
+        dragFrom = -1;
+        const k = at(ev);
+        if (a < 0 || k < 0) return;
+        const r = barRange(spans, a, k);
+        // The whole window picked is the search already on screen.
+        if (r && !(r.fromMs <= bars.fromMs && r.toMs >= bars.toMs) && typeof opts.onPick === 'function') {
+            opts.onPick(r.fromMs, r.toMs);
+        }
+    });
+    svg.addEventListener('mouseleave', () => { dragFrom = -1; hide(); });
 }

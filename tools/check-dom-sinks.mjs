@@ -22,7 +22,41 @@
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 
-const SINK = /\.\s*(innerHTML|outerHTML)\s*=|\.\s*(insertAdjacentHTML|write|writeln|parseFromString)\s*\(/;
+// (2026-11-28, an outside review: srcdoc, setHTMLUnsafe and
+// createContextualFragment take markup as innerHTML does and were not
+// listed; and `=` now means assignment, so a comparison is not a hit.)
+const SINK = /\.\s*(innerHTML|outerHTML|srcdoc)\s*=(?!=)|\.\s*(insertAdjacentHTML|write|writeln|parseFromString|setHTMLUnsafe|createContextualFragment)\s*\(/;
+
+// NAVIGATION BY CALL (2026-11-28). window.open and location.assign/replace
+// go where their first argument says, exactly as an href assignment does,
+// and none was looked at. Safe without a marker in the same forms an href
+// is: a literal or template that cannot carry a scheme or name another host.
+const NAV_SINK = /\bwindow\s*\.\s*(open)\s*\(|\blocation\s*\.\s*(assign|replace)\s*\(/;
+const NAV_SAFE = new RegExp(
+    String.raw`\(\s*(['"` + '`' + String.raw`])(?:#|\/(?!\/)|\.\/)`
+    + String.raw`|\(\s*` + '`' + String.raw`\$\{location\.origin\}`,
+);
+
+/**
+ * A line with its trailing // comment taken off - and only a comment. The
+ * rule was "everything from the first //", which also took the rest of a
+ * line whose STRING held one: `a.title = 'see https://x'; el.innerHTML = s;`
+ * read as `a.title = 'see https:` and the sink after it was never seen.
+ */
+function stripLineComment(line) {
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (quote !== null) {
+            if (ch === '\\') i++;
+            else if (ch === quote) quote = null;
+            continue;
+        }
+        if (ch === '"' || ch === "'" || ch === '`') { quote = ch; continue; }
+        if (ch === '/' && line[i + 1] === '/') return line.slice(0, i);
+    }
+    return line;
+}
 // ATTRIBUTE SINKS (2026-08-31, independent review P2). The original rule
 // covered only markup sinks - innerHTML and friends. It did not look at
 // `.href =`, `.src =`, setAttribute with a dangerous name, style.cssText,
@@ -49,9 +83,10 @@ const ATTR_SINK = new RegExp(
     + String.raw`|\b(eval)\s*\(|new\s+(Function)\s*\(`,
 );
 
-/** A right-hand side that cannot carry a scheme, so it needs no marker. */
+/** A right-hand side that cannot carry a scheme, so it needs no marker. ONE
+ *  slash: `//host/path` begins with a slash too, and names another host. */
 const SAFE_RHS = new RegExp(
-    String.raw`=\s*(['"` + '`' + String.raw`])(?:#|\/|\.\/)`
+    String.raw`=\s*(['"` + '`' + String.raw`])(?:#|\/(?!\/)|\.\/)`
     + String.raw`|=\s*` + '`' + String.raw`\$\{location\.origin\}`,
 );
 
@@ -71,10 +106,14 @@ function scan(src, rel) {
     const lines = src.split(/\r?\n/);
     const hits = [];
     for (let i = 0; i < lines.length; i++) {
-        const bare = lines[i].replace(/\/\/.*$/, '');
+        const bare = stripLineComment(lines[i]);
         const m = SINK.exec(bare);
         if (m && !allowedAt(lines, i)) {
             hits.push({ rel, line: i + 1, sink: m[1] ?? m[2] });
+        }
+        const n = NAV_SINK.exec(bare);
+        if (n && !NAV_SAFE.test(bare.slice(n.index)) && !allowedAt(lines, i)) {
+            hits.push({ rel, line: i + 1, sink: n[1] === 'open' ? 'window.open' : `location.${n[2]}` });
         }
         const a = ATTR_SINK.exec(bare);
         if (a && !SAFE_RHS.test(bare) && !allowedAt(lines, i)) {
@@ -132,6 +171,28 @@ function selfTest() {
         ['comparison is not assignment', 'if (a.href === want) return;\n', 0],
         ['a reasoned marker covers a variable href',
             '// DOM-SINK-OK: URL object, same origin\nlocation.href = url.toString();\n', 0],
+        // ---- three blind spots (2026-11-28, an outside review) ----------
+        ['a // inside a string does not hide a sink after it on the line',
+            "a.title = 'see https://x.example'; el.innerHTML = s;\n", 1],
+        ['nor inside a template', 'a.title = `https://x.example/${p}`; el.innerHTML = s;\n', 1],
+        ['a comment after code is still a comment', 'el.textContent = x; // innerHTML would be wrong here\n', 0],
+        ['an escaped quote does not end the string early', "a.title = 'it\\'s // not a comment'; el.outerHTML = s;\n", 1],
+        ['a protocol-relative literal href names another host', "a.href = '//evil.example/x';\n", 1],
+        ['and so does one in a template', 'a.href = `//${host}/x`;\n', 1],
+        ['flags srcdoc', 'frame.srcdoc = s;\n', 1],
+        ['flags setHTMLUnsafe', 'el.setHTMLUnsafe(s);\n', 1],
+        ['flags createContextualFragment', 'const f = range.createContextualFragment(s);\n', 1],
+        ['flags window.open on a variable', 'window.open(url);\n', 1],
+        ['flags location.assign on a variable', 'location.assign(next);\n', 1],
+        ['flags location.replace on a variable', 'location.replace(next);\n', 1],
+        ['window.open on a root-relative literal is fine', "window.open('/wall.html', '_blank');\n", 0],
+        ['window.open on a protocol-relative literal is not', "window.open('//evil.example');\n", 1],
+        ['window.open on a page named without a slash takes a marker', 'window.open(`wall.html?board=${encodeURIComponent(id)}`);\n', 1],
+        ['and a reasoned marker covers it',
+            '// DOM-SINK-OK: a fixed page of this site, the id encoded\nwindow.open(`wall.html?board=${encodeURIComponent(id)}`);\n', 0],
+        ['location.reload is not a navigation anyone chose', 'location.reload();\n', 0],
+        ['some other object\'s open is not window\'s', 'dialog.open(x); xhr.open("GET", u);\n', 0],
+        ['an innerHTML comparison is not an assignment', "if (el.innerHTML === '') return;\n", 0],
     ];
     for (const [name, src, want] of cases) {
         const got = scan(src, 'fixture.js').length;

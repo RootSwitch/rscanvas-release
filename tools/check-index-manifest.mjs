@@ -99,6 +99,16 @@ export const MANIFEST = [
         needs: 'PRIMARY KEY (entity_id, hour_ts)',
         why: 'slice60: the key leads with entity_id, so each monthly partition is probed, not scanned, per batch',
     },
+    {
+        path: 'log counts: a device page and a sender-filtered search read one sender over a span, and every write upserts by it',
+        needs: 'PRIMARY KEY (source_ip, minute)',
+        why: 'slice74: the key leads with the sender, so one device is a range of its own rows, never a pass over every sender',
+    },
+    {
+        path: 'log counts: the unfiltered Logs bars read every sender over a span, and retention deletes by age',
+        needs: 'log_counts_minute_idx ON log_counts (minute)',
+        why: 'slice74: without it both are a scan of every count row ever kept',
+    },
 ];
 
 export function verify(manifest, sqlText) {

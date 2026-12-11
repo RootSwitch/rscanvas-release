@@ -8,7 +8,7 @@
 // test asserts that behavior ON PURPOSE, so if someone later fixes it
 // with uptime correlation, this file makes them say so.
 
-import { rate32, WRAP32 } from '../src/collector/counters.ts';
+import { rate32, needsOctets32, WRAP32 } from '../src/collector/counters.ts';
 import { rate } from '../src/collector/poll.ts';
 
 let pass = 0;
@@ -85,6 +85,27 @@ console.log('counter rates\n');
     const r = rate(2_000n, 1_000n, 30);
     if (r !== null && Math.abs(r - 1_000 / 30) < 1e-9) ok('64-bit plain delta unchanged');
     else bad('rate() plain delta wrong', r);
+}
+
+// --- which devices are asked for the 32-bit columns at all ----------------------
+{
+    const set = (...i: string[]): Set<string> => new Set(i);
+    if (needsOctets32(['1', '2', '3'], set('1', '2', '3'), set('1', '2', '3')) === false) {
+        ok('every interface answered its 64-bit counters: the 32-bit columns are not asked for');
+    } else bad('a 64-bit device was asked for 32-bit counters');
+    if (needsOctets32(['1', '2'], set(), set()) === true) ok('an agent with no 64-bit counters at all is asked, as it always was');
+    else bad('a legacy agent was not asked');
+    if (needsOctets32(['1', '2', '71'], set('1', '2'), set('1', '2')) === true) {
+        ok('ONE interface without them is enough - a wired port with, a Wi-Fi adapter without');
+    } else bad('a mixed agent was not asked');
+    if (needsOctets32(['1'], set('1'), set()) === false && needsOctets32(['1'], set(), set('1')) === false) {
+        ok('either 64-bit counter is enough for an interface - the same test the poll makes per port (hasHc)');
+    } else bad('the test differs from hasHc');
+    if (needsOctets32([], set(), set()) === false) ok('a device that lists no interfaces is asked for nothing');
+    else bad('an empty device was asked');
+    if (needsOctets32(new Map([['5', 6], ['6', 6]]).keys(), new Map([['5', 1n]]), new Map()) === true) {
+        ok('it reads the walk\'s own maps: an index the 64-bit walk did not return is one without');
+    } else bad('map inputs misread');
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

@@ -14,7 +14,10 @@
 //
 // No state here, so any thread may import it.
 
-const CONTROL = /[\x00-\x08\x0a-\x1f\x7f\u0085\u2028\u2029]/g;
+// The C1 codes too (2026-11-28): 0x80 to 0x9f, of which only NEL was here.
+// 0x9b is a one-character CSI - what ESC [ is - to a terminal that reads
+// eight-bit controls.
+const CONTROL = /[\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]/g;
 
 export function escapeControl(text: string): string {
     return text.replace(CONTROL, (c) =>

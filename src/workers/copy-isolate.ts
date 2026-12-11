@@ -26,10 +26,15 @@ export function isDataError(err: unknown): boolean {
  * that is NOT about content - a structured lane refusal, or any other thrown
  * error - stops the search and hands back every row not yet written, in order,
  * for the queue. Never throws.
+ *
+ * `rowsFault` says which thrown errors are about a row; a data exception by
+ * default. The collector's sample writer adds a duplicate key to it
+ * (sample-writer.ts): a row already in the table is left out the same way.
  */
 export async function copyIsolating<T>(
     rows: readonly T[],
     copy: (part: T[]) => Promise<{ ok: boolean; rowCount: number }>,
+    rowsFault: (err: unknown) => boolean = isDataError,
 ): Promise<{ written: number; dropped: T[]; requeue: T[] }> {
     const parts: T[][] = [[...rows]];
     let written = 0;
@@ -41,7 +46,7 @@ export async function copyIsolating<T>(
             if (!res.ok) return { written, dropped, requeue: [part, ...parts].flat() };
             written += res.rowCount;
         } catch (err) {
-            if (!isDataError(err)) return { written, dropped, requeue: [part, ...parts].flat() };
+            if (!rowsFault(err)) return { written, dropped, requeue: [part, ...parts].flat() };
             if (part.length === 1) { dropped.push(part[0] as T); continue; }
             const mid = Math.ceil(part.length / 2);
             parts.unshift(part.slice(0, mid), part.slice(mid));

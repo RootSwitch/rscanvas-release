@@ -216,9 +216,10 @@ export function fmtSince(ms) {
  */
 export const ALERT_WORDS = {
     'device-down': 'down', reboot: 'restarted', 'device-change': 'changed', 'ping-loss': 'ping loss',
+    'log-rate': 'log rate',
     cpu: 'CPU', mem: 'memory', disk: 'disk', temp: 'temp', 'temp-change': 'temp rising', fan: 'fan',
-    'fan-stopped': 'fan stopped', power: 'power', util: 'load', battery: 'battery', runtime: 'runtime',
-    meter: 'voltage', state: 'power state', 'if-down': 'link down', 'if-util': 'traffic',
+    'fan-stopped': 'fan stopped', 'no-reading': 'no reading', power: 'power', util: 'load', battery: 'battery', runtime: 'runtime',
+    meter: 'voltage', state: 'power state', 'if-down': 'link down', 'if-flap': 'link flapping', 'if-speed': 'slow link', 'if-util': 'traffic',
     'if-errors': 'errors', 'if-discards': 'discards', 'svc-down': 'check down', 'svc-content': 'check content',
     'svc-ms': 'slow check', 'svc-cert': 'certificate', 'path-down': 'no responder', 'path-loss': 'voice loss',
     'path-jitter': 'jitter', 'path-mos': 'MOS', 'path-tput': 'bandwidth', event: 'log', watchdog: 'watchdog',
@@ -260,6 +261,44 @@ export function alertLine(shape) {
     const value = fmtAlertValue(w.value, w.unit);
     const text = `${word}${value === '' ? '' : ` ${value}`}${n > 1 ? ` +${n - 1}` : ''}`;
     return { text, sev: w.sev === 'crit' ? 'crit' : 'warn' };
+}
+
+/**
+ * THE LADDER: what a tile wears for a device's state, one answer for every
+ * renderer (2026-11-28, an outside review).
+ *
+ * It was written out twice in wall.js - the grid's tiles and a drawn
+ * board's - and the two had drifted: the grid knew `pending` (a device added
+ * and not yet answered: no verdict, so the unknown rendering) and the drawn
+ * board did not, so on a drawn board such a device fell through to the last
+ * rung and was painted green, for up to a day. And the filter beside them,
+ * which asks "is this device definitely fine", answered yes for it and hid
+ * it under ?only=problems. Both were what the comments above each said must
+ * not happen. Here the ladder is one function, the filter is its `up` rung
+ * and nothing else, and tools/test-wall-logic.ts holds every state to both.
+ *
+ * In order: no status, or `pending`, is unknown; down is off when the device
+ * is marked as one that is switched off on purpose, else down; anything
+ * else with an open alert is warn; and what is left is up.
+ */
+export function tileState(shape) {
+    const status = shape.status ?? null;
+    if (status === null || status === 'pending') return 'unknown';
+    if (status === 'down') return shape.transient ? 'off' : 'down';
+    if (Number(shape.alerts) > 0) return 'warn';
+    return 'up';
+}
+
+/**
+ * The `only=problems` filter's ONE question, and deliberately the narrow
+ * one: is this device DEFINITELY fine? The `up` rung of the ladder above,
+ * with neither modifier on it. Everything the ladder is unsure or unhappy
+ * about therefore survives the filter - unknown, down, off, warn - and so
+ * do stale and maintenance, which are modifiers rather than states: hiding
+ * errs toward showing, the only safe direction on a screen nobody watches.
+ */
+export function plainlyUp(shape) {
+    return tileState(shape) === 'up' && !shape.stale && !shape.maintenance;
 }
 
 /**

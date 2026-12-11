@@ -10,6 +10,8 @@
 // first stage of that limiter lives here: matches accumulate in memory per
 // key, and a flush emits ONE row per key however many messages fed it.
 
+import { sharedRun, sharedRunDetail } from './regex-shape.ts';
+
 export interface EventRule {
     id: string;
     name: string;
@@ -62,6 +64,9 @@ export interface CompiledRule {
     /** Can this test backtrack at all? Only regex rules can; a substring
      *  match is linear, so only these are worth timing. */
     risky: boolean;
+    /** Why this rule would be refused if it were written today, when it was
+     *  armed all the same because it is already stored (compileRule). */
+    warning?: string;
 }
 
 /** Patterns longer than this are refused at compile - a length cap is the
@@ -236,7 +241,9 @@ export const RULE_BUDGET_MS = 50;
  * refused HERE, at arm time - never discovered per-message on the latency
  * thread.
  */
-export function compileRule(rule: EventRule): { ok: true; compiled: CompiledRule } | { ok: false; detail: string } {
+export function compileRule(
+    rule: EventRule, opts: { stored?: boolean } = {},
+): { ok: true; compiled: CompiledRule } | { ok: false; detail: string } {
     if (rule.pattern.length === 0) return { ok: false, detail: 'empty pattern' };
     if (rule.pattern.length > MAX_PATTERN_LENGTH) {
         return { ok: false, detail: `pattern longer than ${MAX_PATTERN_LENGTH} characters` };
@@ -276,6 +283,22 @@ export function compileRule(rule: EventRule): { ok: true; compiled: CompiledRule
                 + 'fine - a rule matches anywhere in the line already, so those are dropped.',
         };
     }
+    // Two repeats that can share a run of characters, with more of the
+    // pattern after them (regex-shape.ts, 2026-11-28): the cubic shapes the
+    // two refusals above do not see - `(a+){3}$`, `\S+y\S+y\S+z`,
+    // `[\s\S]*a[\s\S]*b` - measured at seconds to never on one line.
+    //
+    // REFUSED WHERE A RULE IS WRITTEN; A RULE ALREADY STORED STAYS ARMED. The
+    // two refusals above have stood since the guard was built, so no stored
+    // rule has their shapes. This one is new, and a rule it would refuse may
+    // have been matching for months: disarming it at an upgrade would trade
+    // a stall somebody has to cause for an alert nobody gets. `stored` (the
+    // ingest worker's reload, and the list the page reads) arms it and
+    // carries the reason as a warning, which the worker logs and the page
+    // puts on the rule's row; the runtime budget stays behind it as before.
+    const shared = sharedRun(re.source);
+    const warning = shared === null ? undefined : sharedRunDetail(shared);
+    if (warning !== undefined && opts.stored !== true) return { ok: false, detail: warning };
     // re.test carries lastIndex state only with the g/y flags, which user
     // patterns here never get - the constructor above adds none.
     // `risky` is what the runtime budget times: a substring rule is linear
@@ -286,6 +309,7 @@ export function compileRule(rule: EventRule): { ok: true; compiled: CompiledRule
         compiled: {
             rule, scope, risky: true,
             test: (msg) => re.test(msg.length > MATCH_TEXT_MAX ? msg.slice(0, MATCH_TEXT_MAX) : msg),
+            ...(warning !== undefined ? { warning } : {}),
         },
     };
 }
@@ -349,6 +373,10 @@ export function keyHost(host: string): string {
 export function overflowKey(ruleId: string): string {
     return `event|${ruleId}|*`;
 }
+
+/** What a host an alert is named for may not carry: C0 and C1 control
+ *  characters, DEL, and the Unicode line and paragraph separators. */
+const HOST_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g;
 
 /** At most this many keys wait in memory for the next flush (review F11). */
 export const PENDING_EVENTS_MAX = 10_000;
@@ -419,7 +447,14 @@ export function matchMessage(
         // the one-row-per-incident upsert stops being a rate limiter. The
         // stored MESSAGE keeps the full host (never-drop applies to the
         // record, not to identity minted from it).
-        const host = (m.host ?? m.sourceIp).slice(0, 255);
+        //
+        // AND WITHOUT A CONTROL CHARACTER (2026-11-28, an outside review).
+        // The name is the sender's claim, and a parser that splits a header
+        // on spaces keeps a line break inside it. From here it becomes the
+        // alert's host: the subject of an email, the title of a push, a
+        // parameter of a forwarded syslog line - which it broke in two. One
+        // visible mark replaces each, here, where identity is minted.
+        const host = (m.host ?? m.sourceIp).replace(HOST_CONTROL, '?').slice(0, 255);
         let key = `event|${c.rule.id}|${keyHost(host)}`;
         let existing = pending.get(key);
         if (existing === undefined && maxPending !== undefined && pending.size >= maxPending) {

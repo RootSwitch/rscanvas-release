@@ -72,10 +72,20 @@ export interface AppendResult { shapes: BoardShape[]; added: string[] }
 export function appendMissing(shapes: BoardShape[], names: string[]): AppendResult {
     if (names.length === 0) return { shapes, added: [] };
     const usedIds = new Set(shapes.map((s) => String(s.id ?? '')));
+    // ONLY FROM A NUMBER THAT CAN BE COUNTED ON FROM (2026-11-28, an outside
+    // review). A document is whatever its editor saved - the save path takes
+    // any JSON, by design - and an id of g9007199254740991 or more is a
+    // number where n + 1 is n: the series stopped advancing, the collision
+    // loop below found the same id used for ever, and the web server's one
+    // thread never answered again. Nobody's generator made such an id; it
+    // stays in the used set, and the series continues from the highest id
+    // that leaves room for every shape about to be added.
     let nextN = 1;
     for (const id of usedIds) {
         const m = /^g([0-9]+)$/.exec(id);
-        if (m) nextN = Math.max(nextN, Number(m[1]) + 1);
+        if (!m) continue;
+        const n = Number(m[1]);
+        if (Number.isSafeInteger(n) && n < Number.MAX_SAFE_INTEGER - names.length) nextN = Math.max(nextN, n + 1);
     }
     // The first empty formality row below everything currently drawn. floor,
     // not round: a shape at y=129 occupies row 0 visually, and starting the

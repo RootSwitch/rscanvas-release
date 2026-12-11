@@ -18,9 +18,10 @@
 //    conflation is now deliberate the other way: a lane whose wait time is not
 //    measured will hide exactly this failure again.
 
+import { isMainThread } from 'node:worker_threads';
 import pg from 'pg';
 import { CONFIG } from '../config.ts';
-import { LANES, ALL_LANES, type Lane, type ExhaustionPolicy } from './lanes.ts';
+import { LANES, ALL_LANES, sessionOptions, type Lane, type ExhaustionPolicy } from './lanes.ts';
 import { currentCaller, type LaneCalls, type LanePhase } from './caller.ts';
 
 export interface Timing {
@@ -262,14 +263,17 @@ function runtime(lane: Lane): LaneRuntime {
         // in the caller, and the caller is exactly what was careful last time
         // and still lost 158GB. An environment variable reaches the function
         // without any code being able to route around it.
-        options: [
-            '-c TimeZone=UTC',
-            process.env.ALLOW_FIXTURE_DROPS === '1' ? '-c rscanvas.allow_fixture_drops=1' : null,
-            spec.statementTimeoutMs === null ? null : `-c statement_timeout=${spec.statementTimeoutMs}`,
-            // Per lane, and lanes.ts says which and why: /api/alerts spent
-            // 730 of its 760 ms JIT-compiling at 30k alerts' worth of rows.
-            spec.jit === false ? '-c jit=off' : null,
-        ].filter(Boolean).join(' '),
+        //
+        // The string itself is lanes.ts's sessionOptions, a pure function
+        // of the lane, the thread and two settings, so a test can hold it
+        // to the letter. It also decides whether this lane's commits wait
+        // for their flush (2026-11-26): the collector's, in its own worker,
+        // do not.
+        options: sessionOptions(lane, {
+            mainThread: isMainThread,
+            collectorSyncCommit: CONFIG.collectorSyncCommit,
+            allowFixtureDrops: process.env.ALLOW_FIXTURE_DROPS === '1',
+        }),
     });
     pool.on('error', (err) => {
         console.error(`[store] idle client error on lane ${lane}: ${err.message}`);

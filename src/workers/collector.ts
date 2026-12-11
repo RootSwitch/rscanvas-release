@@ -14,7 +14,9 @@
 //   FIX 1: refill a freed slot ON COMPLETION, not once per tick. Waiting for
 //          the next tick to reuse a slot wastes the remainder of every tick a
 //          poll finishes early in, and at 50ms per poll against a 1s tick that
-//          is most of the capacity.
+//          is most of the capacity. (The tick is half a second by default
+//          since 2026-11-26 - config.ts pollTickMs says why - and the
+//          arithmetic is the same: a poll is done in a fraction of it.)
 //
 //   FIX 2: cap concurrent DOWN devices separately. Without it, a handful of
 //          dead devices hold most of the slots for ten seconds at a time and
@@ -29,6 +31,8 @@ import { percentiles } from '../collector/percentiles.ts';
 import { installSafetyNet } from '../safety.ts';
 import { OPS, copySamples, closeAll, storeFailureLane, type SampleRow } from '../store/index.ts';
 import { pollDevice } from '../collector/poll.ts';
+import { linkLine } from '../collector/linkchange.ts';
+import { portChangeLine } from '../collector/portchange.ts';
 import { probeAll, type ProbeResult } from '../collector/probe.ts';
 import {
     applySweep, validatePingInterval, type ReachState, type ProbeReading,
@@ -36,8 +40,8 @@ import {
 } from '../collector/reach.ts';
 import { tcpSweep } from '../collector/tcpcheck.ts';
 import { downBudget, liveBudget } from '../collector/lanes.ts';
-import { pollTiming } from '../collector/schedule.ts';
-import { copyIsolating, isDataError } from './copy-isolate.ts';
+import { pollTiming, PollStartSpread } from '../collector/schedule.ts';
+import { keepAgeMs, makeSampleWriter } from './sample-writer.ts';
 import { fpingAvailable, runFpingSweep } from '../collector/fping.ts';
 import type { Target } from '../collector/snmp.ts';
 import type { CollectorStats } from './protocol.ts';
@@ -48,7 +52,7 @@ import { safeLogArgs } from '../logsafe.ts';
 import { runCheck } from '../checks/probe.ts';
 import { CheckScheduler, type ScheduledCheck } from '../checks/scheduler.ts';
 import {
-    BUSY_RUNS_LIMIT, inWindow, isCheckKind, OUTCOME_TEXT, outsideVerdict, parseCheckDef, sampleOf, storedDef,
+    BUSY_RUNS_LIMIT, DOWN_OUTCOMES, inWindow, isCheckKind, OUTCOME_TEXT, outsideVerdict, parseCheckDef, sampleOf, storedDef,
     THROUGHPUT_GAP_S, type CheckDef, type CheckKind, type CheckResult, type ThroughputCheckDef,
 } from '../checks/model.ts';
 import { PathGate, type Release } from '../checks/pathgate.ts';
@@ -308,17 +312,34 @@ function pushSample(arr: number[], v: number): void {
 }
 let polls = 0;
 let failures = 0;
-let samplesWritten = 0;
-let writeFailures = 0;
 let discovered = 0;
+let linkWrites = 0;
+let linkEvents = 0;
+/** How evenly polls start, second by second (schedule.ts PollStartSpread). */
+const pollStarts = new PollStartSpread();
 let skippedNoSlot = 0;
-let lastWriteMs = 0;
 /** Last time each failure kind was logged, so a known-dead fleet stays quiet. */
 const failureLog = new Map<string, number>();
 /** Beta list S6: a per-device note told about hourly - true when it is due
  *  now, and then false for the next hour. Keyed note:deviceId, so it stays
  *  as small as the fleet. */
 const hourlyNotes = new Map<string, number>();
+/** Devices whose one walk across the status columns was not enough, and
+ *  until when they are read one column at a time without trying it (poll.ts
+ *  settleIfStatus). A DAY: the try costs such a device a timeout - ten
+ *  seconds of a poll slot, and a ten-second point on its response-time
+ *  chart - so it is paid once a day, not once an hour; an agent that is
+ *  upgraded, or a path that is fixed, is found again within one. Memory
+ *  only - a restart tries every device once. */
+const singleStatusUntil = new Map<string, number>();
+/** Per device, the ports its last good poll found changed DURING ITS OWN
+ *  READ, and whether that poll held each (poll.ts linkMidRead; the rule is
+ *  linkchange.ts, "a change during the read"). Handed to the device's next
+ *  poll, so a port is held for one poll and never two running. A device
+ *  with none has no entry, which is every device nearly always. Memory
+ *  only: a restart forgets it, and such a port may then wait one poll
+ *  more - never a wrong row. */
+const linkMidRead = new Map<string, Map<string, boolean>>();
 function hourlyFor(key: string): boolean {
     const now = Date.now();
     if (now - (hourlyNotes.get(key) ?? 0) < 3600_000) return false;
@@ -359,53 +380,29 @@ installSafetyNet({ thread: 'collector', onRejection: () => { asyncErrors++; } })
 // Batched across devices rather than written per poll. The collector produces
 // every entity's row each cycle, so at the ceiling that is about 1,000 rows a
 // second, and a COPY per device would spend the lane's budget on protocol.
+//
+// The queue, the write and what becomes of a batch the database would not
+// take are sample-writer.ts: a batch that fails for the database's reasons is
+// kept and written when the database answers (2026-11-27; before that it was
+// dropped), a row refused on its content or already in the table is left out
+// alone (review F7), and what is given up is counted and said.
 
-let pending: SampleRow[] = [];
-let flushing = false;
-/** The batch a flush is writing, for isolating a refused row (review F7). */
-let lastFlushBatch: SampleRow[] | null = null;
+/** The most rows kept through a failing write. A backstop: the rule that
+ *  binds first is the age below. At the tested ceiling, 30,000 entities at
+ *  30 s, four minutes are 240,000 rows and about 40 MB (a row measured at
+ *  170 bytes of heap); 33 devices make 2,500. */
+const SAMPLE_KEEP_MAX = 250_000;
 
-async function flush(): Promise<void> {
-    if (flushing || pending.length === 0) return;
-    flushing = true;
-    try {
-        const batch = pending;
-        pending = [];
-        lastFlushBatch = batch;
-        const t0 = performance.now();
-        const res = await copySamples(batch);
-        lastWriteMs = Number((performance.now() - t0).toFixed(1));
-        if (res.ok) {
-            samplesWritten += res.rowCount;
-        } else {
-            writeFailures++;
-            // The collector lane's policy is wait-and-alarm. Reaching a refusal
-            // means something upstream is badly wrong, and these samples cannot
-            // be recovered - a sample is a measurement of a moment.
-            log(`ALARM sample write refused (${res.reason}), ${batch.length} rows lost`);
-        }
-    } catch (err) {
-        writeFailures++;
-        log('sample write failed:', (err as Error).message);
-        // ONE DEVICE'S VALUE, NOT THE DATABASE (review F7). The COPY carries
-        // every device's rows, and bounds.ts keeps device values storable;
-        // if a row is refused on its content anyway, the rest of the fleet's
-        // rows are written around it rather than lost with it.
-        if (isDataError(err) && lastFlushBatch !== null) {
-            const iso = await copyIsolating(lastFlushBatch, async (part) => {
-                const r = await copySamples(part);
-                return { ok: r.ok, rowCount: r.ok ? r.rowCount : 0 };
-            });
-            samplesWritten += iso.written;
-            log(`  isolated: wrote ${iso.written}, dropped ${iso.dropped.length} refused row(s)`
-                + (iso.dropped[0] ? ` (first: entity ${iso.dropped[0].entityId})` : '')
-                + (iso.requeue.length > 0 ? `, ${iso.requeue.length} lost to a second failure` : ''));
-        }
-    } finally {
-        lastFlushBatch = null;
-        flushing = false;
-    }
-}
+const sampleWriter = makeSampleWriter<SampleRow>({
+    copy: copySamples,
+    ts: (r) => r.ts.getTime(),
+    // Inside the rollup's settling margin, from the same setting: a row
+    // written into an hour the rollup has closed is in no rollup.
+    keepMaxAgeMs: keepAgeMs(CONFIG.rollupSettleMinutes),
+    keepMax: SAMPLE_KEEP_MAX,
+    log: (line) => log(line),
+    describe: (r) => `entity ${r.entityId} at ${r.ts.toISOString()}`,
+});
 
 // --- one device ------------------------------------------------------------------
 
@@ -425,6 +422,7 @@ async function runPoll(device: {
     sys_object_id?: string | null;
     os_version?: string | null;
     identity_ts?: Date | null;
+    serial_ts?: Date | null;
     os_summary?: string | null;
 }): Promise<void> {
     const isDown = device.consecutive_failures >= CONFIG.pollDownAfter;
@@ -441,9 +439,15 @@ async function runPoll(device: {
     // Against the schedule's grid since slice 56 (src/collector/schedule.ts
     // says why), and the grid's next anchor decided here, where the start
     // time is known.
+    // The device's id decides its place in its interval (schedule.ts): the
+    // next poll is due at the first of its places at least half an interval
+    // after this one started, so whatever made this poll late - a restart, a
+    // stall, a first poll - cannot leave the fleet due all at once.
+    const startedMs = Date.now();
+    pollStarts.note(startedMs);
     const timing = pollTiming(
         device.last_poll_ts?.getTime() ?? null, device.poll_anchor_ts?.getTime() ?? null,
-        device.poll_interval_s, Date.now(),
+        device.poll_interval_s, startedMs, device.id,
     );
     const thisLagMs = timing.lagMs;
     if (thisLagMs !== null) pushSample(lagMs, thisLagMs);
@@ -529,7 +533,14 @@ async function runPoll(device: {
             }
             return;
         }
-        const res = await pollDevice(device, cred.value, takenCodes, wantInventory);
+        const res = await pollDevice(device, cred.value, takenCodes, wantInventory,
+            Date.now() < (singleStatusUntil.get(device.id) ?? 0), linkMidRead.get(device.id));
+        // What the NEXT poll must know of this one. A failed poll read no
+        // port, so what the poll before it found stands.
+        if (res.ok) {
+            if (res.linkMidRead.length === 0) linkMidRead.delete(device.id);
+            else linkMidRead.set(device.id, new Map(res.linkMidRead.map((x) => [x.id, x.held])));
+        }
         pushSample(pollMs, performance.now() - t0);
         polls++;
         if (!res.ok && res.errorKind === 'store') {
@@ -592,6 +603,16 @@ async function runPoll(device: {
             log(`${device.name}: ${res.capRefused} new interface(s) not added - the device has `
                 + `${CONFIG.maxInterfacesPerDevice}, its cap (MAX_INTERFACES_PER_DEVICE) [told about hourly while it lasts]`);
         }
+        // The one walk across the status columns was not enough and the
+        // columns were read singly (poll.ts settleIfStatus): which agent
+        // and why, and remembered - the device is read singly for a day
+        // rather than paying for the try on every poll.
+        if (res.statusFallback !== null) {
+            singleStatusUntil.set(device.id, Date.now() + 86_400_000);
+            log(`${device.name}: one walk across ifAdminStatus, ifOperStatus and ifLastChange was not enough - `
+                + `${res.statusFallback}; read one column at a time instead, and for the next day without `
+                + 'trying the one walk [told at each try while it lasts]');
+        }
         // A restart (slice 62): a line each, like a re-enumeration - rare,
         // and the moment a chart has a blank poll in it for a reason.
         if (res.restart.kind === 'restarted') {
@@ -599,8 +620,69 @@ async function runPoll(device: {
                 + ` after at least ${Math.round(res.restart.upBeforeS)}s up - this poll's rates left blank`);
         }
 
+        // LINK CHANGES (src/collector/linkchange.ts): the ifLastChange values
+        // that moved, when each says its port last changed, and what was
+        // concluded from them. One statement for the device, and none at all
+        // on a poll where nothing moved - which is nearly every poll. A line
+        // each in the log; the device page, its timeline and the port's chart
+        // show them (the plan's step 2).
+        if (res.ok && res.linkChanges.length > 0) {
+            const lc = res.linkChanges;
+            const rec = await OPS.recordLinkChanges(
+                device.id, lc.map((x) => x.id), lc.map((x) => x.ticks), lc[0]?.upTicks ?? null,
+                lc.map((x) => x.event?.kind ?? null),
+                lc.map((x) => x.event?.fromOper ?? null), lc.map((x) => x.event?.toOper ?? null),
+                lc.map((x) => x.event?.changeTs ?? null), lc.map((x) => x.lcTs));
+            linkWrites++;
+            if (!rec.ok) {
+                log(`link-change write refused (${rec.reason})`);
+            } else {
+                linkEvents += rec.rows[0]?.recorded ?? 0;
+                const refused = rec.rows[0]?.refused ?? 0;
+                for (const x of lc) {
+                    if (x.event === null) continue;
+                    if (refused > 0 && !hourlyFor(`lc:${x.id}`)) continue;
+                    log(`${device.name} ${x.name}: ${linkLine(x.event, x.afterHold)}`);
+                }
+                if (refused > 0 && hourlyFor(`lccap:${device.id}`)) {
+                    log(`${device.name}: ${refused} link change(s) not recorded - a port is past 100 a day, `
+                        + 'which is an agent moving ifLastChange without the port changing, or a port that '
+                        + 'never settles [told about hourly while it lasts]');
+                }
+            }
+        }
+
+        // WHAT A PORT WAS (sql/slice77.sql): a tracked port's speed,
+        // description or name moved, and the speed a port fell from is kept
+        // or cleared. One statement a device, only when there is something.
+        if (res.ok && res.portChanges.length > 0) {
+            const ev = res.portChanges.flatMap((p) => p.events.map((e) => ({ id: p.id, port: p.name, e })));
+            const ref = res.portChanges.filter((p) => p.was !== undefined);
+            const evIds = ev.map((x) => x.id);
+            const evFields = ev.map((x) => x.e.field);
+            const evOld = ev.map((x) => x.e.old);
+            const evNew = ev.map((x) => x.e.new);
+            const refIds = ref.map((p) => p.id);
+            const refWas = ref.map((p) => p.was ?? null);
+            const refDropped = ref.map((p) => p.dropped);
+            const rec = await OPS.recordPortChanges(device.id, evIds, evFields, evOld, evNew, refIds, refWas, refDropped);
+            if (!rec.ok) {
+                log(`port-change write refused (${rec.reason})`);
+            } else {
+                const refused = rec.rows[0]?.refused ?? 0;
+                for (const x of ev) {
+                    if (refused > 0 && !hourlyFor(`pc:${x.id}:${x.e.field}`)) continue;
+                    log(`${device.name} ${x.port}: ${portChangeLine(x.e)}`);
+                }
+                if (refused > 0 && hourlyFor(`pccap:${device.id}`)) {
+                    log(`${device.name}: ${refused} port change(s) not recorded - a port is past 20 a day for its speed, `
+                        + 'description or name, which is an agent whose value never settles [told about hourly while it lasts]');
+                }
+            }
+        }
+
         if (res.samples.length > 0) {
-            pending.push(...res.samples);
+            sampleWriter.add(res.samples);
             if (res.counters.length > 0) {
                 // ONE statement for the whole device, matching the last-value
                 // write below. The loop this replaces sat directly under a
@@ -648,6 +730,21 @@ async function runPoll(device: {
                     if (!marked.ok) log(`stale-mark write refused (${marked.reason})`);
                 }
             }
+        }
+
+        // A WATCHED SENSOR THE POLL DID NOT REACH has a blank poll too (slice
+        // 76): the batch write above counts the ones that were asked and
+        // gave nothing, on the rows it wrote; this counts the rest. Only on
+        // a poll the device answered, and only when the poll says some went
+        // unread - no statement on an ordinary poll. Outside the block
+        // above on purpose: a poll whose sensor pass never started may have
+        // written no last values at all.
+        if (CONFIG.lastValueWrites && res.ok && res.sensorsUnread) {
+            // ONE statement for the device, like the two batch writes above:
+            // the ids are an argument, not a loop.
+            const written = res.lastValues.map((x) => x.id);
+            const counted = await OPS.countUnreadSensors(device.id, written);
+            if (!counted.ok) log(`unread-sensor count refused (${counted.reason})`);
         }
 
         // Checked, not fired and forgotten. If this write is refused the
@@ -760,7 +857,7 @@ async function dispatch(): Promise<void> {
 }
 
 setInterval(() => { if (running) dispatch().catch(onAsyncError); }, CONFIG.pollTickMs).unref();
-setInterval(() => { if (running) flush().catch(onAsyncError); }, 1000).unref();
+setInterval(() => { if (running) sampleWriter.flush().catch(onAsyncError); }, 1000).unref();
 
 // --- reachability (slice 9) --------------------------------------------------
 //
@@ -1032,7 +1129,7 @@ function onCheckResult(c: ScheduledCheck, r: CheckResult): void {
     }
     const ts = new Date();
     const s = sampleOf(r);
-    pending.push({ entityId: c.id, ts, status: s.status, rttMs: s.rttMs, v: s.v });
+    sampleWriter.add([{ entityId: c.id, ts, status: s.status, rttMs: s.rttMs, v: s.v }]);
     // Slice 59: whether this check counts as outside, by its setting or the
     // address it reached; null (no address) keeps the stored verdict.
     checkLv.push({ id: c.id, ts, r, outside: outsideVerdict(c.def.outside, r.peer) });
@@ -1111,7 +1208,10 @@ function runScheduled(c: ScheduledCheck, retried = false): void {
                 busyRuns.delete(c.code);
             }
             onCheckResult(c, r);
-            checkScheduler.finished(c.code);
+            // What the recorded run said, for the confirming run (a first
+            // failure is followed by one more, soon). The prober's own
+            // failure is no evidence about the service, and says nothing.
+            checkScheduler.finished(c.code, r.outcome === 'ours' ? undefined : { down: DOWN_OUTCOMES.has(r.outcome) });
         })
         .catch((err) => { onAsyncError(err); checkScheduler.finished(c.code); });
 }
@@ -1212,12 +1312,15 @@ function partitionRunwayDays(): number | null {
 //
 // What that permitted, on the day it is most likely to happen: fresh database,
 // collector enabled, fleet seeded. Polls succeed, every copySamples throws
-// because there is no partition for today, and the collector's flush DISCARDS
-// samples on a throw BY DECLARED POLICY - "a sample is a measurement of a
-// moment", which is right. /api/health stays 200 because the heartbeat is fine
-// and writeFailures is not a verdict. Up to an hour of a brand-new
-// deployment's first samples silently do not exist, on the day an operator is
-// most likely to conclude it takes a while to warm up.
+// because there is no partition for today, and the collector's flush DISCARDED
+// samples on a throw by declared policy. /api/health stays 200 because the
+// heartbeat is fine and writeFailures is not a verdict. Up to an hour of a
+// brand-new deployment's first samples silently do not exist, on the day an
+// operator is most likely to conclude it takes a while to warm up.
+//
+// (Since 2026-11-27 a failed batch is kept and tried again, sample-writer.ts -
+// for a few minutes, which is not an hour. The runway is still what keeps
+// this from happening.)
 async function ensurePartitions(): Promise<void> {
     const day = (n: number): string => new Date(Date.now() + n * 86_400_000).toISOString().slice(0, 10);
     const last = day(PARTITION_LOOKAHEAD_DAYS);
@@ -1228,7 +1331,7 @@ async function ensurePartitions(): Promise<void> {
             partitionConsecutiveFailures++;
             log(`ALARM could not ensure sample partitions (${res.reason}) - attempt `
                 + `${partitionConsecutiveFailures}, runway ${partitionRunwayDays() ?? 'unknown'} days `
-                + 'until every sample is discarded on write');
+                + 'until no sample can be written');
             return;
         }
         const made = res.rows[0]?.ensure_daily_partitions ?? 0;
@@ -1289,6 +1392,7 @@ function oldestInFlight(): number | null {
 }
 
 function snapshot(): CollectorStats {
+    const writes = sampleWriter.counts();
     // One sorted copy per window, not one per percentile: this runs every
     // second, and four copy-and-sorts of a 10,000+ entry window were a third
     // of the collector's stalls at 30k (src/collector/percentiles.ts).
@@ -1299,16 +1403,22 @@ function snapshot(): CollectorStats {
         polls,
         failures,
         discovered,
-        samplesWritten,
-        writeFailures,
-        pendingSamples: pending.length,
+        samplesWritten: writes.written,
+        linkWrites,
+        linkEvents,
+        pollStartPeak: pollStarts.read(Date.now()).peak,
+        pollStartMean: pollStarts.read(Date.now()).mean,
+        writeFailures: writes.failures,
+        samplesShed: writes.shed,
+        samplesRefused: writes.refused,
+        pendingSamples: sampleWriter.size,
         inFlight,
         inFlightDown,
         concurrency: CONFIG.pollConcurrency,
         downConcurrency: CONFIG.pollDownConcurrency,
         skippedNoSlot,
         asyncErrors,
-        lastWriteMs,
+        lastWriteMs: writes.lastWriteMs,
         // Poll lag is the criterion: p95 must stay under the interval. A mean
         // hides exactly the tail that matters.
         pollLagP50Ms: lagP50,
@@ -1339,6 +1449,7 @@ function snapshot(): CollectorStats {
             runs: checkRuns,
             notOk: checkNotOk,
             skippedInFlight: checkScheduler.skippedInFlight,
+            confirms: checkScheduler.confirms,
             unreadable: checksUnreadable,
             iperf3: iperf3Present,
             skippedWindow,
@@ -1354,10 +1465,10 @@ function snapshot(): CollectorStats {
             runwayDays: partitionRunwayDays(),
             failures: partitionFailures,
             consecutiveFailures: partitionConsecutiveFailures,
-            // False here means every sample is DISCARDED on write, not queued:
-            // the collector's declared policy is that a sample is a measurement
-            // of a moment and a stale one is worse than none. That makes the
-            // runway more urgent here than in ingest, where the queue absorbs it.
+            // False here means no sample can be written on a known date. The
+            // collector keeps a failed batch for a few minutes only
+            // (sample-writer.ts), where ingest's queue holds 50,000 lines:
+            // the runway is more urgent here.
             healthy: partitionRunwayDays() !== null
                 && (partitionRunwayDays() as number) >= PARTITION_RUNWAY_ALARM_DAYS,
             alarmBelowDays: PARTITION_RUNWAY_ALARM_DAYS,
@@ -1426,7 +1537,7 @@ parentPort?.on('message', async (msg: {
             const cred = resolveCommunity(t.credentialRef);
             if (!cred.ok) {
                 refused.push({
-                    host: t.host, ok: false, sysName: null, sysDescr: null, sysLocation: null,
+                    host: t.host, port: t.port, ok: false, sysName: null, sysDescr: null, sysLocation: null,
                     entities: [], trackedCount: 0, trackedUpCount: 0, notes: [], error: cred.detail, errorKind: 'auth',
                 });
                 continue;
@@ -1479,13 +1590,16 @@ parentPort?.on('message', async (msg: {
     // What it does NOT fix, and must not pretend to: the window between the
     // operator changing the DEVICE and updating RSCanvas. That device really
     // is unreachable for that time and really should alert.
+    // Both reloads are caught here: this handler's promise is nobody's, so a
+    // read that throws - the database away at that moment - would surface as
+    // an unhandled rejection. Their own timers read again regardless.
     if (msg.type === 'credentials') {
-        await loadProfiles();
+        await loadProfiles().catch(onAsyncError);
         return;
     }
     // Slice 58: a service check was added, edited, paused or removed.
     if (msg.type === 'checks') {
-        await loadChecks();
+        await loadChecks().catch(onAsyncError);
         return;
     }
     // Slice 58: the add form's Test button. Run here, on the thread that owns
@@ -1528,8 +1642,8 @@ parentPort?.on('message', async (msg: {
     if (msg.type === 'reset') {
         lagMs.length = 0;
         pollMs.length = 0;
-        polls = 0; failures = 0; samplesWritten = 0; writeFailures = 0;
-        discovered = 0; skippedNoSlot = 0;
+        polls = 0; failures = 0; sampleWriter.resetCounts();
+        discovered = 0; skippedNoSlot = 0; linkWrites = 0; linkEvents = 0;
         hb.reset();
         return;
     }
@@ -1551,28 +1665,40 @@ parentPort?.on('message', async (msg: {
         //
         // In-flight polls settle on their own - each is bounded by its SNMP
         // conversation, and `running = false` stops the refill in runPoll's
-        // finally - and their samples land in `pending`, so the loop waits
-        // for both, bounded, because a wedged poll must not hold shutdown
-        // open forever.
+        // finally - and their samples land in the writer's queue, so the
+        // loop waits for both, bounded, because a wedged poll must not hold
+        // shutdown open forever.
+        //
+        // A flush that FAILED put its rows back (sample-writer.ts), so the
+        // queue is not empty after it and the next turn would try again at
+        // once: against a database that is away that is a refused connection
+        // as fast as the loop can turn, for the whole deadline. So a failed
+        // try waits a quarter second before the next.
         const t0 = Date.now();
-        log(`SHUTDOWN drain-enter inFlight=${inFlight} pending=${pending.length} flushing=${flushing}`);
+        const pause = (ms: number): Promise<void> => new Promise((resolve) => { setTimeout(resolve, ms); });
+        log(`SHUTDOWN drain-enter inFlight=${inFlight} pending=${sampleWriter.size} flushing=${sampleWriter.flushing}`);
         const until = t0 + CONFIG.collectorDrainDeadlineMs;
         while (Date.now() < until) {
-            if (inFlight === 0 && !flushing && pending.length === 0) break;
-            if (!flushing && pending.length > 0) await flush();
-            else await new Promise((resolve) => setTimeout(resolve, 100));
+            if (inFlight === 0 && !sampleWriter.flushing && sampleWriter.size === 0) break;
+            if (!sampleWriter.flushing && sampleWriter.size > 0) {
+                await sampleWriter.flush();
+                if (sampleWriter.failing) await pause(250);
+            } else {
+                await pause(100);
+            }
         }
         // The service checks' last values ride their own once-a-second
         // write; one more pass so a reading taken just before stop is kept.
         await flushCheckLv().catch(onAsyncError);
-        if (inFlight === 0 && !flushing && pending.length === 0) {
+        if (inFlight === 0 && !sampleWriter.flushing && sampleWriter.size === 0) {
             log(`SHUTDOWN drain-exit reason=drained ms=${Date.now() - t0}`);
         } else {
             log(`SHUTDOWN drain-exit reason=deadline ms=${Date.now() - t0} - ALARM abandoning `
-                + `${pending.length} pending sample(s) with ${inFlight} poll(s) still in flight`);
+                + `${sampleWriter.size} pending sample(s) with ${inFlight} poll(s) still in flight`);
         }
         parentPort?.postMessage({ type: 'final', stats: snapshot() });
-        await closeAll();
+        // A close that throws must not keep the worker from its exit.
+        await closeAll().catch(() => { /* the pools are going away with the process */ });
         hb.stop();
         process.exit(0);
     }
@@ -1583,13 +1709,15 @@ parentPort?.on('message', async (msg: {
 // Only the interval was registered, so on a fresh database the first partition
 // creation happened up to an HOUR after the first poll - and every sample
 // written in that hour was discarded, silently, because the collector's flush
-// drops on a throw by design. Ingest has always awaited this; the collector is
-// the writer where the cost is immediate rather than queued.
+// dropped on a throw by design. Ingest has always awaited this; the collector
+// is the writer where the cost comes soonest.
 Promise.all([refreshCodes(), ensurePartitions()]).then(() => {
     parentPort?.postMessage({ type: 'ready' });
     log(`ready, concurrency ${CONFIG.pollConcurrency} (${CONFIG.pollDownConcurrency} for down devices, `
         + `${CONFIG.pollDownConcurrencySource === 'default' ? 'half the pool' : 'by POLL_DOWN_CONCURRENCY'}), `
-        + `floor ${CONFIG.pollIntervalFloorS}s, last-value writes ${CONFIG.lastValueWrites ? 'ON' : 'OFF'}, `
+        + `floor ${CONFIG.pollIntervalFloorS}s, tick ${CONFIG.pollTickMs} ms, `
+        + `last-value writes ${CONFIG.lastValueWrites ? 'ON' : 'OFF'}, `
+        + `commits ${CONFIG.collectorSyncCommit ? 'wait for the drive (COLLECTOR_SYNC_COMMIT=1)' : 'do not wait for the drive'}, `
         + `partition runway ${partitionRunwayDays() ?? 'unknown'} days`);
     dispatch().catch(onAsyncError);
     loadChecks().catch(onAsyncError);

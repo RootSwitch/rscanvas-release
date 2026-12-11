@@ -7,6 +7,8 @@
 import { rowScope, rowToOverride, overrideKey, mergeOverrides } from '../src/alerts/overrides.ts';
 import type { RulesConfig, Override } from '../src/alerts/rules.ts';
 import { evaluate, buildOverrideIndex, resolveRuleInfo, IF_RULE_KINDS } from '../src/alerts/rules.ts';
+import { linkFlapConditions } from '../src/alerts/linkflap.ts';
+import { speedDropConditions } from '../src/alerts/speeddrop.ts';
 
 let pass = 0, fail = 0;
 const eq = (l: string, got: unknown, want: unknown): void => {
@@ -63,9 +65,15 @@ const env: RulesConfig = {
 // The device page's interface badge and the alert detail's MUTED line both
 // come from resolveRuleInfo. Their claim is "this rule raises nothing", and
 // the only honest test of that claim is the engine itself. So for each
-// override arrangement, an interface breaching ALL FOUR rules and a CPU
+// override arrangement, an interface breaching ALL SIX rules and a CPU
 // breaching its default are evaluated, and "muted" from the resolver must
-// equal "no condition of that kind" from evaluate() - per kind, per case.
+// equal "no condition of that kind" from the engine - per kind, per case.
+// The engine is evaluate() and, for the fifth and sixth (link flapping and
+// the speed drop, which have no parent to be held against),
+// alerts/linkflap.ts and alerts/speeddrop.ts - as in the scan. Flapping
+// ships with no level and the speed drop ships off, so this fixture's
+// config gives the one a level and turns the other on: off is
+// tools/test-linkflap.ts's and tools/test-portchange.ts's to hold.
 console.log('\nresolveRuleInfo agrees with evaluate():');
 {
     const base: RulesConfig = {
@@ -73,6 +81,8 @@ console.log('\nresolveRuleInfo agrees with evaluate():');
         ifRules: {
             down: { enabled: true, severity: 'crit' },
             errors: { warn: 1, crit: 10 }, discards: { warn: 5, crit: 50 }, util: { warn: 80, crit: 95 },
+            flap: { warn: 3, crit: 10 },
+            speedDrop: { enabled: true, severity: 'warn' },
         },
         deviceDown: { enabled: true, severity: 'crit' },
         overrides: [],
@@ -81,13 +91,18 @@ console.log('\nresolveRuleInfo agrees with evaluate():');
         devices: [{ name: 'sw1', host: '192.0.2.1', status: 'up' }],
         interfaces: [{ id: 'sw1:1', code: 'IFAA', name: 'Gi0/1', device: { name: 'sw1', status: 'up' },
             adminStatus: 'up', operStatus: 'down', speedBps: 1e9, inBps: 9.9e8, outBps: 0,
-            inErrorsPerSec: 100, outErrorsPerSec: 0, inDiscardsPerSec: 100, outDiscardsPerSec: 0 }],
+            inErrorsPerSec: 100, outErrorsPerSec: 0, inDiscardsPerSec: 100, outDiscardsPerSec: 0, linkDrops: 5,
+            // Slower than it was - and down, so its speed condition is
+            // frozen, which is still a condition: the rule is not muted.
+            advSpeedBps: 1e9, speedWasBps: 1e10 }],
         metrics: [{ code: 'CPU1', host: 'sw1', kind: 'cpu', value: 99 }],
     };
     const cases: Array<[string, Override[]]> = [
         ['no overrides', []],
         ['code mute on if-down', [{ scope: 'code', code: 'IFAA', kind: 'if-down', enabled: false }]],
-        ['code mute on all four', IF_RULE_KINDS.map((k) => ({ scope: 'code' as const, code: 'IFAA', kind: k, enabled: false }))],
+        ['code mute on all six', IF_RULE_KINDS.map((k) => ({ scope: 'code' as const, code: 'IFAA', kind: k, enabled: false }))],
+        ['code mute on if-flap', [{ scope: 'code', code: 'IFAA', kind: 'if-flap', enabled: false }]],
+        ['code levels on if-flap (4/5)', [{ scope: 'code', code: 'IFAA', kind: 'if-flap', warn: 4, crit: 5, enabled: true }]],
         ['host-kind mute on if-errors', [{ scope: 'host-kind', host: 'sw1', kind: 'if-errors', enabled: false }]],
         ['kind mute on if-util', [{ scope: 'kind', kind: 'if-util', enabled: false }]],
         ['a mute on ANOTHER interface', [{ scope: 'code', code: 'IFZZ', kind: 'if-down', enabled: false }]],
@@ -105,7 +120,7 @@ console.log('\nresolveRuleInfo agrees with evaluate():');
     for (const [name, overrides] of cases) {
         const cfg = { ...base, overrides };
         const idx = buildOverrideIndex(overrides);
-        const cs = evaluate(doc as never, cfg);
+        const cs = [...evaluate(doc as never, cfg), ...linkFlapConditions(doc as never, cfg, 60), ...speedDropConditions(doc as never, cfg)];
         for (const k of [...IF_RULE_KINDS, 'cpu']) {
             const code = k === 'cpu' ? 'CPU1' : 'IFAA';
             const info = resolveRuleInfo(idx, cfg, k, code, 'sw1');

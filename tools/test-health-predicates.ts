@@ -26,6 +26,7 @@ import {
     isJobsHealthy, isHeartbeatHealthy, isKernelDropFree, JOB_FAILURES_ALARM,
     evaluateWorkers, WORKER_NAMES, STATS_STALE_MS, FRONTIER_STALE_MS,
     isDbSelfHealthy, WRAPAROUND_ALARM_AGE, isRetentionEnforcing, isNotifyDelivering, NOTIFY_FAILURES_ALARM,
+    isSummaryDelivering, SUMMARY_FAILURES_ALARM, SUMMARY_UNREAD_ALARM_MS, type SummaryHealth,
     isPollRecording, type CollectorStats,
     type PartitionState, type FrontierState, type JobRecordState, type KernelUdpState,
     type WorkerName, type WorkerReport, type HealthVerdict, type DbSelfState,
@@ -91,13 +92,14 @@ for (const [label, input] of [
 // Two writers now report a runway, and both of them being short produced the
 // SAME sentence twice in `problems` - measured against the lab, with no way to
 // tell which writer was in trouble. They also fail differently: ingest queues
-// through a missing partition, the collector discards on the spot.
+// through a missing partition, the collector keeps a few minutes of samples
+// and loses the rest (it kept none before 2026-11-27, and said DISCARDED).
 {
     const bad_ = { ...healthy, healthy: false, runwayDays: 0, consecutiveFailures: 0 };
     const i = isPartitionHealthy(bad_, 'ingest');
     const c = isPartitionHealthy(bad_, 'collector');
     if (!i.healthy && !c.healthy && i.problem !== c.problem
-        && /collector/.test(c.problem) && /DISCARD/i.test(c.problem)) {
+        && /collector/.test(c.problem) && /loses the rest/.test(c.problem)) {
         ok('ingest and collector runway problems are distinguishable, and name what each loses');
         console.log(`         collector: ${c.problem}`);
     } else {
@@ -884,6 +886,57 @@ console.log('\nisNotifyDelivering - a configured channel that has stopped gettin
     if (isNotifyDelivering(undefined).healthy && isNotifyDelivering([]).healthy) {
         ok('no channels, or no ledger yet, is isNotifyConfigSane\'s business, not this one\'s');
     } else bad('absent ledger went red');
+    // A route's topic is its own channel (SLICE-NOTIFY-ROUTING-PLAN.md): said
+    // as the route's, with where to put it right - and without "nobody is
+    // being told", which is not true of a team whose email is arriving.
+    const route = isNotifyDelivering([{ channel: 'ntfy:Network team', trailingFailures: NOTIFY_FAILURES_ALARM,
+        lastDeliveredTs: null, lastAttemptTs: '2026-11-11T18:00:18Z' }]);
+    if (!route.healthy && /the route "Network team"/.test(route.problem) && /System, Notifications/.test(route.problem)
+        && /last delivered never/.test(route.problem) && !/nobody is being told/.test(route.problem)) {
+        ok('a route\'s failing topic is RED, names the route and where to fix it');
+    } else bad('a route\'s failing topic was not named as the route\'s', route);
+}
+
+console.log('\nisSummaryDelivering - the one message that belongs to no alert:');
+{
+    const seen = (o: Partial<SummaryHealth>): SummaryHealth => ({
+        uptimeMs: 3_600_000, readAgeMs: 12_000, readReason: null, enabled: true, relay: true,
+        tries: 0, tryDetail: null, sentTs: '2026-11-23T13:00:04Z', ...o,
+    });
+    if (isSummaryDelivering(seen({})).healthy) ok('on, a relay set, nothing failing: green');
+    else bad('a summary that is getting out went red');
+    if (isSummaryDelivering(seen({ enabled: false, relay: false, tries: 9 })).healthy) ok('off is healthy, and silent, whatever else is so');
+    else bad('a summary that is off went red');
+    const noRelay = isSummaryDelivering(seen({ relay: false }));
+    if (!noRelay.healthy && /no mail relay/.test(noRelay.problem) && /ALERT_SMTP_HOST/.test(noRelay.problem)) {
+        ok('on with no relay is RED and names the two settings');
+    } else bad('on with no relay read as healthy, or did not say what to set', noRelay);
+    const failing = isSummaryDelivering(seen({ tries: SUMMARY_FAILURES_ALARM, tryDetail: 'connect ECONNREFUSED 10.0.0.9:25' }));
+    if (!failing.healthy && /failed its last 3 tries/.test(failing.problem) && /ECONNREFUSED/.test(failing.problem)
+        && /13:00:04/.test(failing.problem)) {
+        ok('three failed tries is RED, says what the relay said and when one last got out');
+    } else bad('a summary that cannot get out read as healthy, or said nothing useful', failing);
+    if (isSummaryDelivering(seen({ tries: SUMMARY_FAILURES_ALARM - 1, tryDetail: 'x' })).healthy) ok('one short of that is a blip');
+    else bad('a blip went red');
+    const never = isSummaryDelivering(seen({ tries: 5, tryDetail: null, sentTs: null }));
+    if (!never.healthy && /last delivered never/.test(never.problem) && /no reason given/.test(never.problem)) {
+        ok('one that has never got out says never');
+    } else bad('never delivered was not said', never);
+    // Absent data is never "off": a setting that cannot be read cannot be due.
+    const unread = isSummaryDelivering(seen({ enabled: false, readAgeMs: SUMMARY_UNREAD_ALARM_MS, readReason: 'busy' }));
+    if (!unread.healthy && /has not been read for 5 min/.test(unread.problem) && /\(busy\)/.test(unread.problem)) {
+        ok('a setting unread for five minutes is RED, with why - even though the last thing read was "off"');
+    } else bad('an unreadable setting read as healthy', unread);
+    if (isSummaryDelivering(seen({ readAgeMs: SUMMARY_UNREAD_ALARM_MS - 1 })).healthy) ok('a read a moment short of that is fine');
+    else bad('a recent read went red');
+    const neverRead = isSummaryDelivering(seen({ enabled: false, readAgeMs: null, uptimeMs: SUMMARY_UNREAD_ALARM_MS }));
+    if (!neverRead.healthy && /has not been read/.test(neverRead.problem)) ok('never read since the start, five minutes in, is RED');
+    else bad('a clock that never ran read as healthy', neverRead);
+    if (isSummaryDelivering(seen({ enabled: false, readAgeMs: null, uptimeMs: 20_000 })).healthy) ok('...and is given its first minutes');
+    else bad('a service twenty seconds old went red');
+    const absent = [isSummaryDelivering(null), isSummaryDelivering(undefined)];
+    if (absent.every((v) => !v.healthy && /absent/.test((v as { problem: string }).problem))) ok('no state at all is RED: absence is not health');
+    else bad('an absent state read as healthy', absent);
 }
 
 console.log('\nisPollRecording - polls the database refused, no longer written against the device:');

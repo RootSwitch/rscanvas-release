@@ -58,6 +58,16 @@ function requestId(buf: Buffer): number {
 console.log('reading the first bytes:');
 eq('a v2c Report reads as version 1, PDU 0xA8', [snmpVersion(response(1, 7, 0xa8)), communityPduTag(response(1, 7, 0xa8))], [1, PDU_REPORT]);
 eq('a v1 GetResponse reads as version 0, PDU 0xA2', [snmpVersion(response(0, 7, 0xa2)), communityPduTag(response(0, 7, 0xa2))], [0, 0xa2]);
+{
+    // The same Report with its version's length written in long form
+    // (2026-11-28): the version read answered null, so the Report was not
+    // recognised as the known shape and went on to the library.
+    const usual = [...response(1, 7, 0xa8)];
+    const body = usual.slice(2);                                  // after SEQUENCE and its one length byte
+    const spelled = Buffer.from(tlv(0x30, [0x02, 0x81, 0x01, 0x01, ...body.slice(3)]));
+    eq('a v2c Report whose version is spelled the long way still reads as version 1, PDU 0xA8 - the shape that is dropped',
+        [snmpVersion(spelled), communityPduTag(spelled)], [1, PDU_REPORT]);
+}
 eq('a request id past 2^31 survives the round trip', requestId(response(1, 2 ** 31 + 5, 0xa2)), 2 ** 31 + 5);
 eq('junk has no PDU tag', communityPduTag(Buffer.from('not snmp at all')), null);
 eq('a truncated message has none either', communityPduTag(Buffer.from([0x30, 0x10, 0x02, 0x01])), null);

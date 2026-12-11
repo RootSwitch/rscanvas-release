@@ -55,6 +55,10 @@ export const IF = {
     /** 1 up, 2 down, 3 testing. */
     ifAdminStatus: '1.3.6.1.2.1.2.2.1.7',
     ifOperStatus: '1.3.6.1.2.1.2.2.1.8',
+    /** TimeTicks: sysUpTime when the port last changed operational state.
+     *  Read beside ifOperStatus so a change between two polls is seen
+     *  (src/collector/linkchange.ts). */
+    ifLastChange: '1.3.6.1.2.1.2.2.1.9',
     /** Counter32. Only used when the HC counters are absent. */
     ifInOctets: '1.3.6.1.2.1.2.2.1.10',
     ifInDiscards: '1.3.6.1.2.1.2.2.1.13',
@@ -62,6 +66,16 @@ export const IF = {
     ifOutOctets: '1.3.6.1.2.1.2.2.1.16',
     ifOutDiscards: '1.3.6.1.2.1.2.2.1.19',
     ifOutErrors: '1.3.6.1.2.1.2.2.1.20',
+} as const;
+
+/**
+ * The three status columns of ifTable - ifAdminStatus (7), ifOperStatus (8)
+ * and ifLastChange (9) - which sit side by side in every agent's tree, so
+ * the poll reads them in ONE walk rather than three (snmp.ts walkColumns).
+ */
+export const IF_STATUS_WALK = {
+    entry: '1.3.6.1.2.1.2.2.1',
+    columns: [7, 8, 9],
 } as const;
 
 /** IF-MIB ifXTable. Same ifIndex, 64-bit counters and better names. */

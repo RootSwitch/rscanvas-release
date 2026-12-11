@@ -49,7 +49,8 @@ async function main(): Promise<void> {
     if (c && c.polls !== undefined) {
         console.log('\ncollector');
         console.log(`  polls ${c.polls}, failures ${c.failures}, discovered ${c.discovered}`);
-        console.log(`  samples written ${Number(c.samplesWritten).toLocaleString()}, write failures ${c.writeFailures}`);
+        console.log(`  samples written ${Number(c.samplesWritten).toLocaleString()}, write failures ${c.writeFailures}`
+            + `, given up ${c.samplesShed ?? 0}, refused ${c.samplesRefused ?? 0}`);
         console.log(`  in flight ${c.inFlight}/${c.concurrency} (down ${c.inFlightDown}/${c.downConcurrency}), skipped ${c.skippedNoSlot}`);
         console.log(`  poll lag  p50 ${c.pollLagP50Ms}ms  p95 ${c.pollLagP95Ms}ms  max ${c.pollLagMaxMs}ms`);
         console.log(`  poll time p50 ${c.pollP50Ms}ms  p95 ${c.pollP95Ms}ms`);

@@ -6,7 +6,7 @@
 // database. The store and route tests need Postgres and live in the drill.
 
 import { encrypt, decrypt, credentialStoreReady, CredentialKeyMissing, _resetKeyCacheForTests } from '../src/credentials/crypto.ts';
-import { validateProfile, NAME_RE, isPermittedEnvRef } from '../src/credentials/profiles.ts';
+import { validateProfile, NAME_RE, isPermittedEnvRef, secretsFit } from '../src/credentials/profiles.ts';
 
 let pass = 0, fail = 0;
 const ok = (l: string): void => { pass++; console.log(`  ok   ${l}`); };
@@ -47,6 +47,21 @@ process.env.RSCANVAS_SECRET = 'a-different-secret'; _resetKeyCacheForTests();
 eq('a value encrypted under one secret does NOT decrypt under another', decrypt(ct), null);
 process.env.RSCANVAS_SECRET = 'test-secret-one'; _resetKeyCacheForTests();
 eq('and decrypts again under the right one', decrypt(ct), 'public');
+
+// ---- the whole tag, or nothing (2026-11-28) -------------------------------
+// The nonce's length was checked and the tag's was not: the runtime takes a
+// GCM tag cut to four bytes when it is not told how long one is.
+console.log('\na stored value with a cut tag:');
+{
+    const stored = encrypt('a-community-string');
+    const [iv, tag, ct] = stored.split(':') as [string, string, string];
+    const tagBytes = Buffer.from(tag, 'base64');
+    eq('what encrypt writes has a sixteen-byte tag, and decrypts', [tagBytes.length, decrypt(stored)], [16, 'a-community-string']);
+    const cut = (n: number): string | null => decrypt(`${iv}:${tagBytes.subarray(0, n).toString('base64')}:${ct}`);
+    eq('cut to fifteen, twelve, eight or four bytes it no longer does - each used to', [cut(15), cut(12), cut(8), cut(4)], [null, null, null, null]);
+    eq('nor to three, one or none', [cut(3), cut(1), cut(0)], [null, null, null]);
+    eq('nor with a byte too many', decrypt(`${iv}:${Buffer.concat([tagBytes, Buffer.from([0])]).toString('base64')}:${ct}`), null);
+}
 
 console.log('\nthe name rule - operator-chosen, never derived:');
 eq('a plain name is fine', validateProfile({ name: 'switches', version: '2c', community: 'x' }).ok, true);
@@ -101,5 +116,38 @@ eq('a lowercase near-miss is refused, not coerced',
 eq('the empty string is refused', isPermittedEnvRef(''), false);
 eq('a dash is not an environment-variable character here',
     isPermittedEnvRef('SNMP_COMMUNITY-EDGE'), false);
+
+// ---- a re-entered secret is one THIS profile has (2026-11-28) --------------
+// "re-enter secret" sent a community for every profile, and the route stored
+// whatever it was sent: on an SNMPv3 profile neither passphrase changed and
+// the answer was "done". The rule, and its words.
+console.log('\na re-entered secret is one the profile has:');
+{
+    const g = (community: boolean, v3AuthKey: boolean, v3PrivKey: boolean) => ({ community, v3AuthKey, v3PrivKey });
+    const fit = (version: string, level: string | null, given: ReturnType<typeof g>): boolean => secretsFit('p', version, level, given).ok;
+    eq('v2c takes a community', fit('2c', null, g(true, false, false)), true);
+    eq('v1 takes a community', fit('1', null, g(true, false, false)), true);
+    eq('v2c refuses an SNMPv3 passphrase, alone or beside a community',
+        [fit('2c', null, g(false, true, false)), fit('2c', null, g(true, false, true))], [false, false]);
+    eq('SNMPv3 refuses a community - the case that was stored and reported as done',
+        [fit('3', 'authPriv', g(true, false, false)), fit('3', 'authNoPriv', g(true, true, false))], [false, false]);
+    eq('authPriv takes the auth passphrase, the privacy passphrase, or both',
+        [fit('3', 'authPriv', g(false, true, false)), fit('3', 'authPriv', g(false, false, true)), fit('3', 'authPriv', g(false, true, true))],
+        [true, true, true]);
+    eq('authNoPriv takes the auth passphrase and refuses a privacy one',
+        [fit('3', 'authNoPriv', g(false, true, false)), fit('3', 'authNoPriv', g(false, false, true)), fit('3', 'authNoPriv', g(false, true, true))],
+        [true, false, false]);
+    eq('noAuthNoPriv has no secret at all', [fit('3', 'noAuthNoPriv', g(false, true, false)), fit('3', 'noAuthNoPriv', g(false, false, true))], [false, false]);
+    eq('nothing given is nothing to do, whatever the profile', [fit('2c', null, g(false, false, false)), fit('3', 'authPriv', g(false, false, false))], [false, false]);
+    const words = (version: string, level: string | null, given: ReturnType<typeof g>): string => {
+        const r = secretsFit('core-v3', version, level, given);
+        return r.ok ? '' : r.detail;
+    };
+    eq('the refusal names the profile, what it is, and what it does have',
+        [words('3', 'authPriv', g(true, false, false)), words('2c', null, g(false, true, false))],
+        ['"core-v3" is an SNMPv3 profile: it has no community. Re-enter its auth passphrase or its privacy passphrase',
+            '"core-v3" is an SNMP v2c profile: its secret is a community, and it has no SNMPv3 passphrases']);
+}
+
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);
 if (fail > 0) process.exit(1);

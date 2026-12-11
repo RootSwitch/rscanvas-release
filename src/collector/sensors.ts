@@ -146,10 +146,15 @@ export function extendKind(name: string): { kind: string; name: string } | null 
 // fallback for agents with broken sysObjectIDs. Styles are executed by the
 // discovery walker and sensorSample below.
 
-export interface VendorTempScalar { name: string; oid: string; div: number }
+/** `limitOid`: the agent's own upper limit for this reading, where it serves
+ *  one beside it. A reading that sits exactly on its limit is the limit read
+ *  back, not a temperature (atOwnLimit), and is discovered untracked. */
+export interface VendorTempScalar { name: string; oid: string; div: number; limitOid?: string }
+/** `pct`: the agent gives a percentage and no sizes (ISS's memory and flash):
+ *  the 'pct' style, for a kind whose readers divide used by total. */
 export interface VendorMetric {
     kind: string; name: string; oid: string; div: number;
-    unit?: string; max?: number;
+    unit?: string; max?: number; pct?: boolean;
     ok?: number[]; unknown?: number[]; okText?: string; alarmText?: string;
 }
 /** A walked table of named parts, each one state row: Cisco's supplies and
@@ -167,7 +172,12 @@ export interface Vendor {
     label: string;
     prefix?: string;
     descr?: RegExp;
-    cpu?: { style: 'walk-gauge-pct' | 'scalar-gauge-pct'; oid: string; fallback?: string };
+    /** An OID only this vendor's tree answers, for an agent whose
+     *  sysObjectID and description name nobody (vendorsToProbe). */
+    probe?: string;
+    /** `tracked: false`: the reading is listed, not watched (an ISS switch's,
+     *  which is no gauge). Watched when absent. */
+    cpu?: { style: 'walk-gauge-pct' | 'scalar-gauge-pct'; oid: string; fallback?: string; tracked?: boolean };
     mem?: { style: 'used-free-pools'; nameOid: string; usedOid: string; freeOid: string };
     temp?: { style: 'scalars'; sensors: VendorTempScalar[] }
         | { style: 'walk-tenthF'; oid: string }
@@ -310,7 +320,79 @@ export const VENDORS: Vendor[] = [
             { kind: 'meter', name: 'Line voltage', oid: '1.3.6.1.4.1.318.1.1.12.1.15.0', div: 1, unit: 'V', max: 260 },
         ],
     },
+    {
+        // Aricent's ISS: the switch software under QNAP's QSW managed
+        // switches and other makers' gear (2026-11-14). The agent walked - a
+        // QSW, in July 2026 and again in November after a firmware update -
+        // names itself nowhere a rule can read: its sysObjectID is the bare
+        // mib-2 root and its sysDescr one word. So it is known by its own
+        // tree answering (`probe`: discovery asks once, and only of an agent
+        // nothing else matched). It serves no HOST-RESOURCES; what it has is
+        // the ISS system group's scalars (ARICENT-ISS-MIB, issSystem):
+        //
+        //   .68  issSwitchCurrentCPUThreshold   percent
+        //   .73  issSwitchCurrentRAMUsage       percent, no sizes
+        //   .75  issSwitchCurrentFlashUsage     percent, no sizes
+        //   .66  issSwitchCurrentTemperature    C, beside its limits (.64, .65)
+        //
+        // WHAT THE TWO WALKS SAY ABOUT EACH. Memory and flash moved between
+        // them (48 to 66, 57 to 58): readings. The temperature read 40 both
+        // times, four months apart - exactly its own upper limit - which is
+        // the limit read back: the stack is not wired to the switch's own
+        // sensor. (The switch has one, and a fan: its maker's software reads
+        // both over I2C and serves neither over SNMP - no value in either
+        // walk is near the fan's speed, and ENTITY-MIB's five fan rows have
+        // no name and no reading.) limitOid has the temperature discovered
+        // untracked while that is so, one click to watch on a model where
+        // it is real.
+        //
+        // THE PROCESSOR IS LISTED AND NOT WATCHED EITHER (2026-11-15). It
+        // read 0 in both walks and was tracked at first, on the argument
+        // that a wrong 0 misleads nobody. Its first day in production said
+        // what it is: 3,530 polls, 3,326 of them 0 and 204 of them 99, and
+        // not one other value - the 99s scattered around the clock, the
+        // switch's answer time the same in both. That is no load gauge, and
+        // two 99s on consecutive polls raised the CPU alert at crit six
+        // times in that day. tracked: false; one click to watch on a model
+        // where it moves between the two.
+        //
+        // DELIBERATELY NOT MAPPED: .71 the supply voltage (230 both times,
+        // equal to its own surge limit, on a switch fed by a DC brick), and
+        // the versions at .2 and .3 as anything but the stack's own
+        // (identity.ts) - they did not move with the maker's firmware.
+        key: 'aricent-iss',
+        label: 'Aricent ISS (QNAP QSW and others)',
+        probe: '1.3.6.1.4.1.2076.81.1.1.0',                 // issSwitchName
+        cpu: { style: 'scalar-gauge-pct', oid: '1.3.6.1.4.1.2076.81.1.68.0', tracked: false },
+        temp: {
+            style: 'scalars',
+            sensors: [{
+                name: 'Switch', oid: '1.3.6.1.4.1.2076.81.1.66.0', div: 1,
+                limitOid: '1.3.6.1.4.1.2076.81.1.65.0',
+            }],
+        },
+        metrics: [
+            { kind: 'mem', name: 'Memory', oid: '1.3.6.1.4.1.2076.81.1.73.0', div: 1, pct: true },
+            { kind: 'fs', name: 'Flash', oid: '1.3.6.1.4.1.2076.81.1.75.0', div: 1, pct: true },
+        ],
+    },
 ];
+
+/** The vendors an agent can only be told for by asking: the ones with a
+ *  probe OID. Discovery GETs them together, once, for an agent matchVendor
+ *  could not name; the first whose OID answers with text is the vendor. */
+export function vendorsToProbe(): Vendor[] {
+    return VENDORS.filter((v) => v.probe !== undefined);
+}
+
+/** Which of the probed vendors answered: a non-empty value at its OID. */
+export function vendorFromProbe(answer: (oid: string) => unknown): Vendor | null {
+    for (const v of vendorsToProbe()) {
+        const got = answer(v.probe as string);
+        if (got !== null && got !== undefined && String(got).trim() !== '') return v;
+    }
+    return null;
+}
 
 /** Longest sysObjectID prefix wins; sysDescr regex is the fallback for
  *  agents with broken sysObjectIDs. The trailing-dot compare lets a
@@ -348,6 +430,16 @@ export const fsTracked = (descr: string): boolean => !FS_NOISE.test(descr);
  *  wrapped negatives. Implausible readings discover UNTRACKED rather than
  *  hidden, so a human can still opt one in. */
 export const plausibleC = (c: number | null): boolean => c !== null && c > 0 && c < 110;
+
+/** A reading that equals the agent's own limit for it, to the unit: the
+ *  limit read back where the agent is wired to no sensor (an ISS switch's
+ *  temperature, 40 with a limit of 40 in two walks four months apart).
+ *  Discovered
+ *  untracked, like any other implausible reading. A real sensor that happens
+ *  to sit on its limit when discovered is one click from watched - and at
+ *  its limit is where the device's own alarm already is. */
+export const atOwnLimit = (raw: number | null, limit: number | null): boolean =>
+    raw !== null && limit !== null && raw === limit;
 
 /** Absent fan bays and stopped fans read 0: only spinning fans are tracked
  *  at discovery, and a TRACKED fan that later drops to 0 still polls and
@@ -414,6 +506,27 @@ const numOrNull = (x: unknown): number | null => {
 };
 
 /**
+ * The allocation unit of an hr-storage row, asked WITH its counts on every
+ * poll. net-snmp fits a filesystem into the table's 32-bit columns by its
+ * size alone: while the size in its own units is past 2^31 it halves the
+ * counts and doubles the unit, worked out again at every refresh. So a
+ * filesystem whose size crosses one of those powers of two - a ZFS dataset
+ * with no quota, whose size is its used plus the pool's free, or a volume
+ * grown or shrunk - is answered with its counts doubled and its unit halved,
+ * or the other way, and the unit kept from discovery reads its bytes double
+ * or half while the percent stays right (a NAS's datasets after a large
+ * replication filled its pool, 2026-12-03). Derived from the row's size OID,
+ * so no stored row is rewritten; undefined for a row whose OIDs are not the
+ * hrStorage table's.
+ */
+export function hrUnitsOid(extra: SensorExtra): string | undefined {
+    if (extra.style !== 'hr-storage' || extra.sizeOid === undefined) return undefined;
+    const head = `${HR_SENSORS.hrStorageSize}.`;
+    if (!extra.sizeOid.startsWith(head) || extra.sizeOid.length === head.length) return undefined;
+    return `${HR_SENSORS.hrStorageAllocationUnits}.${extra.sizeOid.slice(head.length)}`;
+}
+
+/**
  * Raw reading for string-flavoured styles. `extend` output can be multiline
  * with banners before the number (upsc's SSL notice) - the first numeric
  * line wins. BMC strings ("600.00rpm", "Not Available") parse leniently;
@@ -474,7 +587,12 @@ export function sensorSample(
         return out;
     }
     if (extra.style === 'hr-storage') {
-        const alloc = extra.allocUnits !== undefined && extra.allocUnits > 0 ? extra.allocUnits : 1;
+        // The unit the agent gave with these counts (hrUnitsOid) when it
+        // answered one; the unit kept from discovery otherwise.
+        const unitsOid = hrUnitsOid(extra);
+        const given = unitsOid !== undefined ? numOrNull(get(unitsOid)) : null;
+        const kept = extra.allocUnits !== undefined && extra.allocUnits > 0 ? extra.allocUnits : 1;
+        const alloc = given !== null && given > 0 ? given : kept;
         const used = numOrNull(get(extra.usedOid ?? ''));
         const size = numOrNull(get(extra.sizeOid ?? ''));
         if (used !== null) out.v0 = used * alloc;
@@ -490,6 +608,17 @@ export function sensorSample(
         // The agent's own state rides along only where there are words for
         // it, so a UPS's rows stay exactly what they always were.
         if (extra.texts !== undefined) out.v1 = raw;
+        return out;
+    }
+    if (extra.style === 'pct') {
+        // A percentage with no sizes behind it (an ISS switch's memory and
+        // flash): the percent over a hundred, so everything that divides
+        // used by total - the roster, the alert scan, the rollups - reads it
+        // right, and the card and chart say percent (extra.unit). Outside
+        // 0 to 100 is a decode artifact, not a reading.
+        const raw = numOrNull(get(extra.valueOid ?? ''));
+        const v = raw === null ? null : raw / div;
+        if (v !== null && v >= 0 && v <= 100) { out.v0 = v; out.v1 = 100; }
         return out;
     }
     if (extra.style === 'tenthF') {

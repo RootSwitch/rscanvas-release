@@ -125,6 +125,23 @@ function main(): void {
             [...pending.keys()], ['event|7|192.0.2.9']);
     }
     {
+        // A host is the sender's claim, and the header is split on spaces: a
+        // line break rides inside it (2026-11-28). It became the alert's
+        // host - an email's subject, a push's title, a forwarded line.
+        // Built from character codes so no editing layer can turn an escape
+        // into the character it names.
+        const ch = (...codes: number[]): string => String.fromCharCode(...codes);
+        const pending = new Map<string, PendingEvent>();
+        matchMessage([compiled()], pending, msg({ host: `evil${ch(13, 10)}<34>1${ch(0)}x${ch(0x9b)}y${ch(0x2028)}z${ch(0x7f)}` }));
+        const p = [...pending.values()][0];
+        eq('a control character in a claimed host is one visible mark in the alert\'s host - CR, LF, NUL, a C1 code, a line separator, DEL',
+            p?.host, 'evil??<34>1?x?y?z?');
+        eq('and in its key, so the same forged name folds into one alert', p?.alertKey, 'event|7|evil??<34>1?x?y?z?');
+        const plain = new Map<string, PendingEvent>();
+        matchMessage([compiled()], plain, msg({ host: 'core-sw-01.example' }));
+        eq('an ordinary name is untouched', [...plain.values()][0]?.host, 'core-sw-01.example');
+    }
+    {
         const pending = new Map<string, PendingEvent>();
         matchMessage([compiled({ source: 'trap' })], pending, msg({ proto: 'syslog' }));
         eq('a trap-scoped rule ignores syslog', pending.size, 0);

@@ -21,8 +21,10 @@ type Lines = number | { f: number; w: number };
 const {
     clampNum, PREF_SPEC, fmtAge, fmtSince, chooseCols, chooseLayout, wallHeightNeeded, AUTO_SCALE_MAX,
     visibleFields, tileLineCount, alertLine, statusLine, fmtAlertValue, fmtWallBps, fmtWallMbps, shortHardware, TEXT_CAP,
-    pickFcols, fitAxis, themeRoster, shuffled, nextShift, shownFields,
+    pickFcols, fitAxis, themeRoster, shuffled, nextShift, shownFields, tileState, plainlyUp,
 } = await import('../public/wall-logic.js' as string) as {
+    tileState: (shape: WallShape & { stale?: boolean; maintenance?: boolean }) => string;
+    plainlyUp: (shape: WallShape & { stale?: boolean; maintenance?: boolean }) => boolean;
     fmtSince: (ms: number) => string;
     chooseLayout: (sectionLines: Lines[][], dials: LayoutDials, prev?: { cols: number; scale: number }) => { cols: number; scale: number };
     AUTO_SCALE_MAX: number;
@@ -493,6 +495,31 @@ console.log('\nlengths a tile can predict (2026-10-31, the operator\'s second wa
         ['QEMU Virtual CPU version 2.5+', 'CRS326-24G-2S+', 'Intel Core i7-8700']);
     eq('and every shortened name fits under the cap',
         ['AMD Ryzen 5 3500U', 'AMD Ryzen 7 6800H', 'AMD Ryzen 9 7950X', 'Intel Xeon E-2288G', 'ethernet_32769'].every((n) => n.length <= TEXT_CAP), true);
+}
+
+console.log('\ntileState / plainlyUp - one ladder for every renderer, and the filter that is its top rung (2026-11-28):');
+{
+    // Every state the server sends, with and without an open alert.
+    eq('no status at all is unknown', tileState({}), 'unknown');
+    eq('a device added and not yet answered is unknown, not up - on a drawn board it was painted green',
+        [tileState({ status: 'pending' }), tileState({ status: 'pending', alerts: 0 }), tileState({ status: 'pending', alerts: 2 })],
+        ['unknown', 'unknown', 'unknown']);
+    eq('down is down', tileState({ status: 'down' }), 'down');
+    eq('down and switched off on purpose is off', tileState({ status: 'down', transient: true }), 'off');
+    eq('up with an open alert is warn', tileState({ status: 'up', alerts: 1 }), 'warn');
+    eq('up with none is up', [tileState({ status: 'up' }), tileState({ status: 'up', alerts: 0 })], ['up', 'up']);
+    eq('down outranks its alerts', tileState({ status: 'down', alerts: 3 }), 'down');
+
+    // The filter hides ONLY what the ladder calls up, with neither modifier.
+    const shapes = [
+        {}, { status: 'pending' }, { status: 'down' }, { status: 'down', transient: true },
+        { status: 'up', alerts: 1 }, { status: 'up' }, { status: 'up', stale: true }, { status: 'up', maintenance: true },
+    ];
+    eq('under only=problems exactly one of these eight is hidden: the up device with nothing on it',
+        shapes.map((s) => plainlyUp(s)), [false, false, false, false, false, true, false, false]);
+    eq('a pending device survives the filter - it was hidden as if it were fine', plainlyUp({ status: 'pending', alerts: 0 }), false);
+    eq('the filter and the ladder cannot disagree: hidden means up, for every one of them',
+        shapes.every((s) => !plainlyUp(s) || tileState(s) === 'up'), true);
 }
 
 console.log(`\n${fail === 0 ? 'PASS' : 'FAIL'} - ${pass} passed, ${fail} failed`);

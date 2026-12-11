@@ -11,7 +11,9 @@
 
 import {
     summarizeOS, osText, familyOf, firstLine, routerosBoardFromDescr, unifiModelFromDescr, apcModel,
-    pickEntityModel, firmwareLags, wantsEntityModel, cleanModel, wantsIdentityRead,
+    pickEntityModel, firmwareLags, wantsEntityModel, cleanModel, wantsIdentityRead, isShippedIss,
+    cleanSerial, pickEntitySerials, wantsEntitySerial, CHANGE_FIELD_WORDS, SERIAL_MAX, SERIAL_MEMBERS_MAX,
+    processorName, PROCESSOR_UNNAMED,
 } from '../src/collector/identity.ts';
 import { deviceChangeConditions, deviceChangeKey, DEVICE_CHANGE_KIND } from '../src/alerts/changes.ts';
 import {
@@ -144,6 +146,79 @@ eq('boot firmware behind its RouterOS', [firmwareLags('7.7', '7.20.1'), firmware
 eq('only gear with no rule (and Cisco) is walked for ENTITY-MIB',
     [wantsEntityModel(null), wantsEntityModel('cisco'), wantsEntityModel('netsnmp'), wantsEntityModel('routeros')], [true, true, false, false]);
 
+// --- the serial number (slice 78) ---------------------------------------------------------
+//
+// Every value here is MADE UP. The shapes are the shelf walks' - a MikroTik's
+// twelve characters, an APC's fifteen, a Catalyst's eleven - and the classes
+// and indexes are a Catalyst 9300's as walked: the stack at 1, the chassis at
+// 1000, a power supply and an uplink module under it.
+console.log('\nthe serial number (slice 78):');
+eq('a serial as stored: one line, trimmed; blank is none',
+    [cleanSerial('  HXX0LAB00001 \n'), cleanSerial(''), cleanSerial('   '), cleanSerial(null), cleanSerial('FIRST\nSECOND')],
+    ['HXX0LAB00001', null, null, null, 'FIRST']);
+eq('...at most 64 characters, and an agent\'s own placeholder is kept as sent',
+    [cleanSerial('S'.repeat(70))?.length, SERIAL_MAX, cleanSerial('To Be Filled By O.E.M.')], [64, 64, 'To Be Filled By O.E.M.']);
+const CLS = new Map<string, unknown>([['1', 11], ['1000', 3], ['1005', 5], ['1009', 6], ['1040', 9], ['1041', 10]]);
+const SER = new Map<string, unknown>([['1', 'STACK000001'], ['1000', 'CHASSIS0001'], ['1005', ''], ['1009', 'POWER000001'],
+    ['1040', 'MODULE00001'], ['1041', '']]);
+eq('a switch: its chassis row\'s serial - not the stack\'s, the power supply\'s or the module\'s',
+    pickEntitySerials(SER, CLS), 'CHASSIS0001');
+// 1. chassis rows, in index order, each distinct serial, joined.
+eq('a stack of two: each member\'s, in index order however the walk arrived',
+    pickEntitySerials(new Map<string, unknown>([['2000', 'CHASSIS0002'], ...SER]), new Map<string, unknown>([['2000', 3], ...CLS])),
+    'CHASSIS0001, CHASSIS0002');
+eq('...the index is a number: member 10 comes after member 9',
+    pickEntitySerials(new Map<string, unknown>([['10000', 'TENTH'], ['9000', 'NINTH']]), new Map<string, unknown>([['10000', 3], ['9000', 3]])),
+    'NINTH, TENTH');
+eq('the same serial on two chassis rows is said once',
+    pickEntitySerials(new Map<string, unknown>([['1000', 'SAME'], ['2000', 'SAME']]), new Map<string, unknown>([['1000', 3], ['2000', 3]])), 'SAME');
+// 2. no chassis row has one: the stack row's.
+eq('no chassis row has a serial: the stack row\'s',
+    pickEntitySerials(new Map<string, unknown>([['1', 'STACK000001'], ['1000', ''], ['1009', 'POWER000001']]),
+        new Map<string, unknown>([['1', 11], ['1000', 3], ['1009', 6]])), 'STACK000001');
+// 3. the agent answers no class at all: the first serial it gives.
+eq('no class answered at all: the first serial, by index',
+    pickEntitySerials(new Map<string, unknown>([['7', 'SEVENTH'], ['1', ''], ['3', 'THIRD']]), new Map()), 'THIRD');
+eq('...and with no class map at all', pickEntitySerials(new Map<string, unknown>([['1', 'ONLYONE']]), null), 'ONLYONE');
+// 4. classes answered, none a chassis or a stack: nothing.
+eq('classes answered and none is a chassis or a stack: nothing - a power supply\'s serial is not the device\'s',
+    pickEntitySerials(new Map<string, unknown>([['1009', 'POWER000001'], ['1040', 'MODULE00001']]),
+        new Map<string, unknown>([['1009', 6], ['1040', 9]])), null);
+// 5. nothing to read.
+eq('no serial anywhere: nothing',
+    [pickEntitySerials(new Map(), CLS), pickEntitySerials(null, null), pickEntitySerials(new Map<string, unknown>([['1000', '  ']]), CLS)],
+    [null, null, null]);
+eq('a walk gives buffers and numbers as often as strings',
+    pickEntitySerials(new Map<string, unknown>([['1000', Buffer.from('CHASSIS0001')]]), new Map<string, unknown>([['1000', '3']])),
+    'CHASSIS0001');
+{
+    const many = new Map<string, unknown>();
+    const cls = new Map<string, unknown>();
+    for (let i = 1; i <= 20; i++) { many.set(String(i * 1000), `MEMBER${String(i).padStart(5, '0')}`); cls.set(String(i * 1000), 3); }
+    const s = pickEntitySerials(many, cls) ?? '';
+    eq('a stack past sixteen members lists sixteen and says how many more',
+        [s.split(', ').length, s.startsWith('MEMBER00001, MEMBER00002'), s.endsWith('MEMBER00016 (+4 more)'), SERIAL_MEMBERS_MAX],
+        [16, true, true, 16]);
+}
+eq('ENTITY-MIB is asked for a serial where it is asked for a model, and nowhere else',
+    [wantsEntitySerial(null), wantsEntitySerial('cisco'), wantsEntitySerial('routeros'), wantsEntitySerial('apc'),
+        wantsEntitySerial('unifi'), wantsEntitySerial('netsnmp'), wantsEntitySerial('windows')],
+    [true, true, false, false, false, false, false]);
+eq('a recorded change names the field in words', [CHANGE_FIELD_WORDS.serial, CHANGE_FIELD_WORDS.firmware], ['serial number', 'boot firmware']);
+
+console.log('\nAricent\'s ISS as it ships (a QNAP QSW walked in July and again in November 2026):');
+eq('one word for a description and mib-2 for an object ID: named - with the stack\'s firmware once its tree has been read',
+    [summarizeOS('1.3.6.1.2.1', 'SNMPV2', null), summarizeOS('1.3.6.1.2.1', 'SNMPV2', '6.7.2'), summarizeOS('.1.3.6.1.2.1', ' SNMPV2 ', '6.7.2')],
+    ['Aricent ISS', 'Aricent ISS (firmware 6.7.2)', 'Aricent ISS (firmware 6.7.2)']);
+eq('the word alone, or the object ID alone, names nothing: the agent\'s own line stands',
+    [summarizeOS('1.3.6.1.4.1.99999.1', 'SNMPV2', '6.7.2'), osText(null, 'SNMPV2', '6.7.2'), summarizeOS('1.3.6.1.2.1', 'Some switch', '6.7.2'),
+        osText('1.3.6.1.2.1', 'Some switch', '6.7.2')],
+    [null, 'SNMPV2', null, 'Some switch']);
+eq('a description that names itself wins over a version left behind by another device at the address',
+    summarizeOS('1.3.6.1.4.1.8072.3.2.10', 'Linux host 6.8.0-45-generic #45-Ubuntu SMP', '6.7.2'), 'Linux 6.8.0-45-generic');
+eq('the pair is both or nothing', [isShippedIss('1.3.6.1.2.1', 'SNMPV2'), isShippedIss(null, 'SNMPV2'), isShippedIss('1.3.6.1.2.1', null),
+    isShippedIss('1.3.6.1.2.1.1', 'SNMPV2')], [true, false, false, false]);
+
 console.log('\nwhen the poll reads the identity:');
 const want = (o: Partial<Parameters<typeof wantsIdentityRead>[0]>) => wantsIdentityRead({
     inventory: false, neverRead: false, restarted: false, storedOs: 'RouterOS 7.20.6', osNow: 'RouterOS 7.20.6', ...o });
@@ -154,6 +229,8 @@ eq('a description that moved, with no restart the uptime could show (the lab dri
     want({ osNow: 'RouterOS 7.24.5 (stable)' }), true);
 eq('no stored words yet, or none now: no (the never-read rule covers the first)', [want({ storedOs: null, osNow: 'X' }),
     want({ osNow: null })], [false, false]);
+eq('a release that learns a family\'s words - the stored line is the agent\'s one word, the words now name it: read at once',
+    want({ storedOs: 'SNMPV2', osNow: osText('1.3.6.1.2.1', 'SNMPV2', null) }), true);
 
 // --- the change alert -----------------------------------------------------------------
 console.log('\nthe change alert (alerts/changes.ts):');
@@ -175,6 +252,9 @@ eq('past the hold: severity null, so it clears - with the same words', (() => {
     const x = run([dev({ changeAgeS: CHANGE_HOLD_S })])[0];
     return x && [x.severity, x.label.endsWith('(stable)')];
 })(), [null, true]);
+eq('a stack\'s member replaced: the alert\'s words are the record\'s', run([dev({
+    changeText: 'serial number CHASSIS0001, CHASSIS0002 -> CHASSIS0001, CHASSIS0003',
+})])[0]?.label, 'R1 (10.0.0.1) changed: serial number CHASSIS0001, CHASSIS0002 -> CHASSIS0001, CHASSIS0003');
 eq('inside a maintenance window: recorded, raises nothing', run([dev({ changePlanned: true })])[0]?.severity, null);
 eq('no change on record: a condition, severity null', run([dev({ changeAgeS: null, changeText: null })])[0]?.severity, null);
 eq('transient or muted: nothing', [run([dev({ transient: true })]).length, run([dev({ muted: true })]).length], [0, 0]);
@@ -189,6 +269,24 @@ eq('evaluate() is untouched by it', evaluate({ devices: [dev()] }, { ...DEFAULT_
     .some((x) => x.kind === DEVICE_CHANGE_KIND), false);
 eq('the detail a notification carries', varsFor({ kind: DEVICE_CHANGE_KIND, severity: 'warn', value: null, unit: '' } as never, 'raise').detail,
     'what the device runs or is changed - an upgrade, a downgrade, or a part swapped');
+
+// A PROCESSOR ITS AGENT CANNOT NAME (2026-11-24). Two Windows guests on a
+// real fleet answered the processor's name with "Unknown Processor Type",
+// and it was stored and shown where a model would be. Three answers, each
+// told apart, because the store does a different thing with each.
+console.log('\nthe processor as its agent names it:');
+eq('a name is kept as written', processorName('AMD Ryzen 9 7950X 16-Core Processor'), 'AMD Ryzen 9 7950X 16-Core Processor');
+eq('less the vendor prefix, as before', [processorName('GenuineIntel: Intel(R) N150'), processorName('AuthenticAMD: AMD EPYC 7302P')],
+    ['Intel(R) N150', 'AMD EPYC 7302P']);
+eq('its inner spacing is the agent\'s own', processorName('Intel(R) Core(TM) i7-8700 CPU  @ 3.20GHz'), 'Intel(R) Core(TM) i7-8700 CPU  @ 3.20GHz');
+eq('the placeholder is an answer of none', processorName('Unknown Processor Type'), PROCESSOR_UNNAMED);
+eq('whatever its case and spacing', [processorName('  unknown   processor TYPE '), processorName('UNKNOWN PROCESSOR TYPE')], ['', '']);
+eq('and after a vendor prefix', processorName('GenuineIntel: Unknown Processor Type'), '');
+eq('no answer is no answer', [processorName(null), processorName(undefined)], [null, null]);
+eq('an empty answer keeps what is stored, as before', [processorName(''), processorName('   ')], [null, null]);
+eq('a name that only contains the words is a name', processorName('Unknown Processor Type 2 (rev B)'), 'Unknown Processor Type 2 (rev B)');
+eq('a virtual processor that names itself is kept', processorName('QEMU Virtual CPU version 2.5+'), 'QEMU Virtual CPU version 2.5+');
+eq('an answer of none is the empty string and nothing else', PROCESSOR_UNNAMED, '');
 
 console.log(`\n${pass} passed, ${fail} failed`);
 if (fail === 0) process.exitCode = 0;

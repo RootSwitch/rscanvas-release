@@ -22,6 +22,7 @@
 //    time and again at every run's resolution.
 
 import net from 'node:net';
+import { embeddedIpv4, ipv6Groups } from '../net/addr.ts';
 
 /** svc-* are services; path-voice (slice 60) is a path test against an
  *  iperf3 responder at a site. */
@@ -159,13 +160,17 @@ export function isPublicAddress(address: string): boolean {
         return true;
     }
     if (kind === 6) {
-        const x = address.toLowerCase();
-        const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(x);
-        if (mapped) return isPublicAddress(mapped[1] as string);
-        if (x === '::' || x === '::1') return false;
-        if (/^f[cd][0-9a-f]{2}:/.test(x)) return false;       // unique local, fc00::/7
-        if (/^fe[89ab][0-9a-f]:/.test(x)) return false;       // link-local
-        if (x.startsWith('ff')) return false;                 // multicast
+        // By its bytes, not its spelling (net/addr.ts): `::ffff:7f00:1` and
+        // `0:0:0:0:0:0:0:1` were both called public here.
+        const v4 = embeddedIpv4(address);
+        if (v4 !== null) return isPublicAddress(v4);
+        const g = ipv6Groups(address);
+        if (g === null) return false;
+        const first = g[0] as number;
+        if (g.slice(0, 7).every((n) => n === 0) && ((g[7] as number) === 0 || (g[7] as number) === 1)) return false;   // :: and ::1
+        if ((first & 0xfe00) === 0xfc00) return false;        // unique local, fc00::/7
+        if ((first & 0xffc0) === 0xfe80) return false;        // link-local, fe80::/10
+        if ((first & 0xff00) === 0xff00) return false;        // multicast, ff00::/8
         return true;
     }
     return false;
@@ -275,6 +280,31 @@ export const DOWN_OUTCOMES: ReadonlySet<OutcomeName> = new Set<OutcomeName>([
 /** Busy runs in a row before the responder reads as taken over. */
 export const BUSY_RUNS_LIMIT = 12;
 
+/**
+ * TWO FAILED RUNS IN A ROW (2026-11-22, the operator). One run of a web or
+ * TCP check that fails is one lost packet as often as it is an outage: on
+ * the author's network a check of an outside site every five minutes missed
+ * one answer in about 4,400 runs, and that one was a critical alert for five
+ * minutes and two messages. So svc-down needs the run before to have failed
+ * too (src/alerts/rules.ts), the way a response-time alert has needed two
+ * slow runs since 2026-10-07.
+ *
+ * Waiting a whole interval for that second run would make a five-minute
+ * check five minutes later with a real outage. So a FIRST failed run is
+ * followed by one more, soon (src/checks/scheduler.ts): half a minute after
+ * it ended, or half the check's interval where that is sooner. It is an
+ * ordinary run - recorded, charted, judged - and the check's grid does not
+ * move.
+ *
+ * Web and TCP only. A path test (voice, throughput) is a heavy call with a
+ * retry and a busy rule of its own, and path-down is not this rule.
+ */
+export const CONFIRM_KINDS: ReadonlySet<CheckKind> = new Set<CheckKind>(['svc-http', 'svc-tcp']);
+export const CONFIRM_DELAY_MS = 30_000;
+export function confirmDelayMs(intervalMs: number): number {
+    return Math.min(CONFIRM_DELAY_MS, Math.floor(intervalMs / 2));
+}
+
 /** It answered with content an assertion could judge (or tried to). */
 export const ANSWERED_OUTCOMES: ReadonlySet<OutcomeName> = new Set<OutcomeName>([
     'ok', 'wrong-content', 'too-large',
@@ -348,13 +378,24 @@ export function addressRefusal(address: string): string | null {
         return null;
     }
     if (kind === 6) {
-        const a = address.toLowerCase();
-        // An IPv4-mapped address is judged as the IPv4 address it carries.
-        const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(a);
-        if (mapped) return addressRefusal(mapped[1] as string);
-        if (/^fe[89ab][0-9a-f]:/.test(a)) return 'link-local (fe80::/10)';
-        if (a === '::') return 'unspecified (::)';
-        if (a.startsWith('ff')) return 'multicast (ff00::/8)';
+        // BY ITS BYTES, NOT ITS SPELLING (2026-11-28, an outside review;
+        // net/addr.ts). An address that carries an IPv4 address is judged as
+        // that address - and this recognised only one way of writing one,
+        // `::ffff:a.b.c.d`. A URL parser hands the same address back as
+        // `::ffff:a9fe:a9fe`, so `http://[::ffff:169.254.169.254]/` was
+        // accepted as a check's target and passed again at every run: the
+        // one refusal the checks make, for the one place cloud metadata
+        // lives, undone by a spelling. Loopback and private ranges are NOT
+        // refused, here or for IPv4: a monitor's targets are on its LAN, and
+        // on itself.
+        const v4 = embeddedIpv4(address);
+        if (v4 !== null) return addressRefusal(v4);
+        const g = ipv6Groups(address);
+        if (g === null) return 'not an address';
+        const first = g[0] as number;
+        if ((first & 0xffc0) === 0xfe80) return 'link-local (fe80::/10)';
+        if (g.every((n) => n === 0)) return 'unspecified (::)';
+        if ((first & 0xff00) === 0xff00) return 'multicast (ff00::/8)';
         return null;
     }
     return 'not an address';

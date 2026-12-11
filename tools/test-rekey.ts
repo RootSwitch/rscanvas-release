@@ -3,7 +3,7 @@
 //
 //   node tools/test-rekey.ts
 
-import { planRekey, type KnownInterface } from '../src/collector/rekey.ts';
+import { planRekey, parkLine, type KnownInterface } from '../src/collector/rekey.ts';
 
 // An early exit without a verdict must read as FAILURE, not as a green run
 // with no output (the test-walk incident, 2026-09-01).
@@ -167,6 +167,43 @@ eq('a null or empty name never matches anything',
     { moves: [], parks: [], fresh: ['9'] });
 eq('nothing seen, nothing planned', planRekey([], [k('a', '1', 'eth0')]), { moves: [], parks: [], fresh: [] });
 eq('nothing known, everything fresh', planRekey([s('1', 'eth0')], []), { moves: [], parks: [], fresh: ['1'] });
+
+console.log('\nwhat the log says of a park (found in production, 2026-11-19):');
+{
+    // A restart re-deals five bridges in a cycle: each takes the number of
+    // the one before it. Every row is parked AND moved, and the log said of
+    // each "its adapter is no longer there" before moving it.
+    const known = [k('a', '3', 'br-a'), k('b', '4', 'br-b'), k('c', '5', 'br-c'),
+                   k('d', '7', 'br-d'), k('e', '8', 'br-e')];
+    const seen = [s('3', 'br-e'), s('4', 'br-a'), s('5', 'br-b'), s('7', 'br-c'), s('8', 'br-d')];
+    const p = planRekey(seen, known);
+    eq('the cycle moves all five by name', p.moves.map((m) => `${m.name} ${m.fromIdx}>${m.toIdx}`),
+        ['br-e 8>3', 'br-a 3>4', 'br-b 4>5', 'br-c 5>7', 'br-d 7>8']);
+    eq('and parks all five first', p.parks.map((x) => x.id).sort(), ['a', 'b', 'c', 'd', 'e']);
+    eq('a row parked for its own move gets no line: the move says where it went',
+        p.parks.map((x) => parkLine(p, x)), [null, null, null, null, null]);
+}
+{
+    // The +1 shift: b and c are parked to let a and b in, and both move on.
+    const known = [k('a', '1', 'eth0'), k('b', '2', 'eth1'), k('c', '3', 'eth2')];
+    const p = planRekey([s('2', 'eth0'), s('3', 'eth1'), s('4', 'eth2')], known);
+    eq('a shift: the parked rows move too, so no park line', p.parks.map((x) => parkLine(p, x)), [null, null]);
+}
+{
+    // The same shift, but the last adapter is gone and its number reused:
+    // eth3's row is parked and has nowhere to go. That park is told.
+    const known = [k('a', '1', 'eth0'), k('b', '2', 'eth1'), k('c', '3', 'eth2'), k('d', '4', 'eth3')];
+    const p = planRekey([s('2', 'eth0'), s('3', 'eth1'), s('4', 'eth2')], known);
+    eq('the row whose adapter is gone is parked and not moved',
+        [p.parks.some((x) => x.id === 'd'), p.moves.some((m) => m.id === 'd')], [true, false]);
+    const lines = p.parks.map((x) => parkLine(p, x)).filter((l) => l !== null);
+    eq('one park line, for that row alone', lines.length, 1);
+    eq('it names the row and its old number', lines[0]?.startsWith('eth3: ifIndex 4 freed - '), true);
+    eq('and does not claim the adapter is gone - twins the planner refuses read the same',
+        /no longer there/.test(lines[0] ?? ''), false);
+    eq('it says what is known: the number is another\'s, its own was not found',
+        /another interface's now.*not found at a new one/.test(lines[0] ?? ''), true);
+}
 
 console.log('\nsteady state:');
 eq('every index already known: no moves, nothing fresh',

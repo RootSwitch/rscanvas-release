@@ -11,6 +11,14 @@ const num = (name: string, dflt: number): number => {
     return v;
 };
 
+// A switch that must be one or the other, said so at start: `num(...) === 1`
+// reads a 2, or a 10 meant as "on", as off without a word.
+const zeroOrOne = (name: string, dflt: 0 | 1): 0 | 1 => {
+    const v = num(name, dflt);
+    if (v !== 0 && v !== 1) throw new Error(`${name} must be 0 or 1, got ${JSON.stringify(process.env[name])}`);
+    return v;
+};
+
 // An env var set to the empty string is not a configured value. `??` disagrees,
 // which cost the spike a seed run: an empty DATABASE_URL survived as an empty
 // connection string and failed deep inside the driver as a SASL error about
@@ -321,8 +329,54 @@ export const CONFIG = {
      * deliberately; a floor that one code path can bypass is not a floor.
      */
     pollIntervalFloorS: num('POLL_INTERVAL_FLOOR_S', 30),
-    /** How often the scheduler looks for due devices. */
-    pollTickMs: num('POLL_TICK_MS', 1000),
+    /**
+     * How often the scheduler looks for due devices, beside the look it
+     * takes whenever a poll finishes.
+     *
+     * HALF A SECOND since 2026-11-26, where it was a whole one. A poll
+     * that comes due while nothing else is finishing waits for this, so it
+     * is how late a sample can be stamped against its place in the
+     * interval. That used to be hidden on a busy fleet: each poll was held
+     * some tens of milliseconds by its own commits, completions overlapped,
+     * and the chain of looks seldom broke. With the collector's commits no
+     * longer waiting for the drive (store/lanes.ts) a poll is done in
+     * thirteen milliseconds and the tick showed through - 73% of a
+     * 30,000-entity fleet's samples within a quarter second of their
+     * interval, where 84 to 90% had been. At half a second it is 88 to 89%:
+     * what the schedule was. A small fleet always waited on the tick - 33
+     * devices ran a median 480 ms late - and waits half as long.
+     *
+     * WHY NOT A QUARTER SECOND, which was the default for one afternoon.
+     * Measured on that fleet over like quarter hours of one build, the
+     * service's and PostgreSQL's processor time together, as shares of one
+     * core:
+     *
+     *   1000 ms   137 to 140%   71 to 72% within a quarter second
+     *    500 ms   145 to 147%   88 to 89%
+     *    250 ms   153 to 154%   99.7%
+     *
+     * two stretches each. No value differs between the three - a rate is
+     * worked out over the time actually between two samples - so the last
+     * step buys evenness alone, at about the price of the first again.
+     *
+     * The looks themselves do not account for the cost: a look is two
+     * reads of the devices table (2 ms of this process's time and 3 of
+     * PostgreSQL's over 1,555 devices), and the nine more reads a second
+     * at 250 are 2 points of its 14 to 16. Where the rest goes is NOT
+     * ESTABLISHED - a fleet polled evenly through the second in place of a
+     * bunch at its start is my reading. I had written "three more small
+     * reads a second" before measuring any of it. A small fleet pays
+     * nothing that shows. 1000 is the old behaviour.
+     *
+     * (The WAL is not part of the case, as far as is known. I also wrote
+     * that 250 made 7 to 9% more of it and 500 none; a second stretch at
+     * 500 then made 10% more than the first. By PostgreSQL's own
+     * checkpoint lines, quarter hours with nothing near them read the same
+     * at 250 as at 1000. Those just after a restart of the service - which
+     * every measured stretch was - read about a tenth higher at the shorter
+     * ticks, for a reason not found.)
+     */
+    pollTickMs: num('POLL_TICK_MS', 500),
     /**
      * When /api/health/work starts reporting the collector as not keeping up.
      * A MEDIAN poll later than one whole interval means half the fleet has
@@ -411,6 +465,21 @@ export const CONFIG = {
      */
     lastValueWrites: num('LAST_VALUE_WRITES', 1) === 1,
 
+    /**
+     * Whether the collector's commits wait until their WAL is on the drive.
+     *
+     * 0, the default: they do not (store/lanes.ts, commitWaits - more than
+     * half of what a 30k fleet's drive was asked to write was that wait,
+     * and a small install's much the same share). After a crash of PostgreSQL
+     * or a power cut the collector's last half second or so of readings may
+     * be missing; the database is consistent and nothing else is touched.
+     * 1 puts the wait back, as PostgreSQL's own default has it, for an
+     * install that would rather pay the writes. Read with the house's 0/1,
+     * and anything else stops the service at start with its name: a typo
+     * here must not quietly choose a durability.
+     */
+    collectorSyncCommit: zeroOrOne('COLLECTOR_SYNC_COMMIT', 0) === 1,
+
     // --- the scheduled jobs (slice 5) -----------------------------------------
     jobsEnabled: num('JOBS_ENABLED', 0) === 1,
 
@@ -454,6 +523,11 @@ export const CONFIG = {
      * Five minutes is thirty times the worst measured commit lag. It must be
      * larger than the deepest queue any writer can build in front of `samples`.
      * See roll_up_chunk in sql/slice5.sql for the full sequence.
+     *
+     * The collector's writer is that queue since 2026-11-27, and it reads
+     * this number: a batch whose write failed is kept and tried again for
+     * this margin less a minute, never longer (workers/sample-writer.ts,
+     * keepAgeMs). Set to one or less, a failed batch is not kept at all.
      */
     rollupSettleMinutes: num('ROLLUP_SETTLE_MINUTES', 5),
     /**
@@ -535,6 +609,25 @@ export const CONFIG = {
     pendingContactH: num('PENDING_CONTACT_H', 24),
     /** Cleared-alert history retention. */
     alertRetentionDays: num('ALERT_RETENTION_DAYS', 90),
+    /** How long the record of link changes is kept (sql/slice71.sql): a
+     *  month, like the logs it is read beside. */
+    linkEventRetentionDays: num('LINK_EVENT_RETENTION_DAYS', 30),
+    /** The link-flapping alert's window (alerts/linkflap.ts): its level is
+     *  a number of drops in this many minutes. The rule itself ships with no
+     *  level, so this does nothing until one is set. */
+    linkFlapWindowMin: num('LINK_FLAP_WINDOW_MIN', 60),
+    /** The log-rate alert's window (alerts/lograte.ts): its level is a
+     *  number of lines received from a device's address in this many
+     *  minutes, and a device's page shows the same count. The rule itself
+     *  ships with no level, so this alerts nothing until one is set. */
+    logRateWindowMin: num('LOG_RATE_WINDOW_MIN', 5),
+    /** The no-reading alert's hold (alerts/noreading.ts): a watched sensor
+     *  that has given no reading for this many minutes of its device
+     *  answering raises a warn. An hour: over two weeks of the author's
+     *  own network the longest such stretch that ended by itself was 26
+     *  minutes (a dataset unmounted while it is replicated to, nightly),
+     *  and a sensor that has truly stopped stays stopped. */
+    noReadingAlertMin: num('NO_READING_ALERT_MIN', 60),
     /**
      * How long an untracked, superseded generation corpse (see
      * pruneCorpseInterfaces) survives before the retention job removes it.
@@ -668,6 +761,21 @@ export const CONFIG = {
      * outages; a flood that never slows still sheds, only later.
      */
     ingestQueueMax,
+
+    /**
+     * How often the count of received lines by sender is written
+     * (sql/slice74.sql): one statement, and none when no line came. Ten
+     * seconds keeps a device's page and the coming level within a scan of
+     * the truth; every write is a commit of its own, which is why it is
+     * not every second.
+     */
+    logCountFlushMs: num('LOG_COUNT_FLUSH_MS', 10_000),
+    /**
+     * How many sender-minutes that count may hold between two writes. A
+     * source address is whatever a packet claims, so past this the rest are
+     * counted together and their senders not named (src/syslog/logcounts.ts).
+     */
+    logCountSendersMax: num('LOG_COUNT_SENDERS_MAX', 20_000),
 
     /**
      * How many open per-host alerts one syslog or trap rule may hold

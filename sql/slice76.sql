@@ -1,0 +1,32 @@
+-- Slice 76 (2026-11-15): a watched sensor that has stopped giving a reading.
+-- IDEAS-2026-11-12.md, "a tracked sensor that stops answering while its
+-- device is up".
+--
+-- A sensor with no reading freezes its own rules - a reading nobody has is
+-- not a comfortable number - and until now that was the end of it: the card
+-- went blank, the alert that might have been raised could not be, and
+-- nothing was sent. Two domain controllers lost their processor readings to
+-- an update this way and were found by a person.
+--
+-- lv_blank_polls counts the polls IN A ROW on which the device answered and
+-- this sensor gave nothing the alert scan could judge. The collector keeps
+-- it in the statement that already rewrites the row on every poll
+-- (OPS.updateLastValuesBatch), so it costs no write of its own: back to 0
+-- on any reading, one more on a blank. A sensor the poll never reached -
+-- the deadline ended the pass, or the pass failed - is counted by a second
+-- statement that matches no row in the steady state
+-- (OPS.countUnreadSensors).
+--
+-- POLLS, NOT A TIME, on purpose. A poll that failed is not counted, so the
+-- hours a device was switched off, or this service was stopped, are not
+-- hours a sensor "gave no reading"; a time since the first blank would have
+-- to be told about every such gap. The alert scan turns the count into
+-- minutes with the device's own poll interval (src/alerts/noreading.ts).
+--
+-- Interfaces and service checks never count: an interface gone from its
+-- agent's table has its own stamp (lv_stale_since), and a check its own
+-- "no run since".
+--
+-- A constant default, so the add is a catalogue change and rewrites nothing.
+
+ALTER TABLE entities ADD COLUMN IF NOT EXISTS lv_blank_polls integer NOT NULL DEFAULT 0;

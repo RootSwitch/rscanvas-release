@@ -33,9 +33,33 @@ export interface ProbedDevice {
     sysLocation?: unknown;
 }
 
-/** A probed device's name: what it calls itself, else what we called it. */
+/** The longest name a device has: the rename route's rule and the add form's. */
+export const DEVICE_NAME_MAX = 120;
+
+/**
+ * A probed device's name: what it calls itself, else what we called it.
+ *
+ * MADE A NAME THE ROSTER CAN KEEP (2026-11-28, an outside review). This was
+ * `sysName ?? host`, and `??` only steps aside for a sysName that is absent.
+ * An agent whose sysName is the EMPTY string - never set, which is ordinary
+ * on cheap gear and nothing hostile - gave a device named "": a blank row in
+ * the roster, no name to rename it by, and the second such device refused as
+ * a collision with the first. And whatever else an agent put there went in
+ * as it came: a line break, three hundred characters - a name typed on the
+ * add form with either is refused, and this is the same column.
+ *
+ * So what the device says is tidied the way a name is read: control
+ * characters and runs of white space become one space, the ends are
+ * trimmed, and it is cut to the longest name there is. If nothing is left,
+ * the address is the name, as it is for a device that says nothing.
+ * Every place that needs the name asks here - the proposal the page shows,
+ * the already-known check, and the write - so they cannot disagree.
+ */
 export function probedName(r: ProbedDevice): string {
-    return String(r.sysName ?? r.host);
+    const said = typeof r.sysName === 'string'
+        ? r.sysName.replace(CONTROL_CHARS_ALL, ' ').replace(/\s+/g, ' ').trim().slice(0, DEVICE_NAME_MAX).trim()
+        : '';
+    return said !== '' ? said : String(r.host);
 }
 
 export interface LocationGroup { value: string; devices: string[] }
@@ -318,6 +342,9 @@ export function standingFields(s: ProbeStanding): { known: boolean; nameTaken: s
  */
 const CONTROL_CHARS = new RegExp(
     `[${String.fromCharCode(0)}-${String.fromCharCode(31)}${String.fromCharCode(127)}]`);
+/** Every one of them, for probedName's tidy. A function declaration above
+ *  reads this at call time, long after this line has run. */
+const CONTROL_CHARS_ALL = new RegExp(CONTROL_CHARS.source, 'g');
 
 /**
  * One host's explicit-name override from the add body's `names` map -
@@ -336,11 +363,43 @@ export function normalizeExplicitName(
     if (typeof v !== 'string') return { ok: false, detail: 'an explicit name must be a string' };
     const name = v.trim();
     if (name === '') return { ok: true, name: null };
-    if (name.length > 120) return { ok: false, detail: 'a device name is at most 120 characters' };
+    if (name.length > DEVICE_NAME_MAX) return { ok: false, detail: `a device name is at most ${DEVICE_NAME_MAX} characters` };
     if (CONTROL_CHARS.test(name)) {
         return { ok: false, detail: 'a device name cannot contain control characters' };
     }
     return { ok: true, name };
+}
+
+/**
+ * The probe result that is THIS device's: its address AND its port.
+ *
+ * Rediscover probes the devices it is given and then looked each one's
+ * result up by address alone (2026-11-28, an outside review). Two devices
+ * on one address - several agents behind one NAT address, told apart by
+ * port; a lab's whole mock fleet on one loopback address - each took the
+ * FIRST result for that address, so one device's interfaces and sensors
+ * were written onto the other. A result that carries no port (an older
+ * collector's) is matched by address as before.
+ */
+export function probedFor<T extends { host?: unknown; port?: unknown }>(
+    probed: readonly T[], host: string, port: number,
+): T | undefined {
+    return probed.find((p) => String(p.host) === host && (p.port === undefined || p.port === null || Number(p.port) === port));
+}
+
+/** The longest a device's poll interval is taken as at add time: a day. */
+export const POLL_INTERVAL_CEILING_S = 86_400;
+
+/**
+ * The poll interval a device is added with: whole seconds from `floorS` to a
+ * day. `Math.max(30, Number(v) || 30)` kept 45.5 as 45.5, "Infinity" as
+ * Infinity and 3e9 as itself, and each then reached the insert and came
+ * back as "refused by the database". Not a number, or absent: the floor.
+ */
+export function normalizePollInterval(v: unknown, floorS: number): number {
+    const n = typeof v === 'number' || (typeof v === 'string' && v.trim() !== '') ? Number(v) : NaN;
+    if (!Number.isFinite(n)) return floorS;
+    return Math.min(POLL_INTERVAL_CEILING_S, Math.max(floorS, Math.round(n)));
 }
 
 export interface ProbeRequest {
@@ -387,12 +446,22 @@ export function normalizeProbeRequest(
         return { ok: false, detail: `"${first}"${more} is not an IP address: a device is added by its `
             + `address, and names are not looked up` };
     }
+    // THE PORT IS A PORT (2026-11-28). `Number(body.port) || 161` let -5,
+    // 70000, 161.5 and Infinity through: the probe failed in the library's
+    // words, and a forced add stored 70000 for every poll to fail on. Absent,
+    // empty or 0 - what an empty number box sends - is the default, as it
+    // was; anything else is a whole number a port can be.
+    const portGiven = body.port !== undefined && body.port !== null && body.port !== '' && Number(body.port) !== 0;
+    const port = portGiven ? Number(body.port) : 161;
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        return { ok: false, detail: 'the port is a whole number from 1 to 65535' };
+    }
     return {
         ok: true,
         req: {
             hosts,
             version: body.version === '1' ? '1' : body.version === '3' ? '3' : '2c',
-            port: Number(body.port) || 161,
+            port,
             credentialRef: typeof body.credentialRef === 'string' && body.credentialRef !== ''
                 ? body.credentialRef : 'SNMP_COMMUNITY',
         },

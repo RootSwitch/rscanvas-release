@@ -72,6 +72,13 @@ export function scanServiceOf(r: ServiceRow): ScanService {
             const p = outcomeName(r.prev_v5 ?? null);
             return p !== null && ANSWERED_OUTCOMES.has(p) && typeof r.prev_v0 === 'number' ? r.prev_v0 : null;
         })(),
+        // The run before FAILED (two failed runs in a row, 2026-11-22): a
+        // down outcome of any kind - a timeout after a refusal is still two
+        // runs in a row that were not served. No run before is not a failure.
+        prevDown: (() => {
+            const p = outcomeName(r.prev_v5 ?? null);
+            return p !== null && DOWN_OUTCOMES.has(p);
+        })(),
         tls: r.tls,
         certDays: r.kind === 'svc-http' ? r.lv_v2 : null,
         ...(voice !== undefined ? { voice } : {}),

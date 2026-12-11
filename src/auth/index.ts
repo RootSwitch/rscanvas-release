@@ -26,6 +26,7 @@ import { OPS } from '../store/index.ts';
 import { hashPassword, verifyPassword, DUMMY_HASH } from './password.ts';
 import { isRole, type Principal, type Role } from './authorize.ts';
 import { safeLogArgs } from '../logsafe.ts';
+import { ipv6Groups, mappedIpv4 } from '../net/addr.ts';
 
 const SESSION_TTL_S = 30 * 24 * 3600;      // 30 days, sliding
 const SESSION_REFRESH_S = 15 * 24 * 3600;  // refresh when less than this remains
@@ -419,14 +420,15 @@ export function lockoutMs(nth: number): number {
  * eighteen quintillion fresh buckets.
  */
 export function addressKey(ip: string): string {
-    const v4mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip);
-    if (v4mapped) return `ip:${v4mapped[1]}`;
-    if (!ip.includes(':')) return `ip:${ip}`;
-    const [head = '', tail] = ip.split('::');
-    const h = head === '' ? [] : head.split(':');
-    const t = tail === undefined || tail === '' ? [] : tail.split(':');
-    const groups = tail === undefined ? h : [...h, ...Array(Math.max(0, 8 - h.length - t.length)).fill('0'), ...t];
-    return `ip6:${groups.slice(0, 4).map((g) => g.toLowerCase().replace(/^0+(?=.)/, '')).join(':')}::/64`;
+    // By its bytes (net/addr.ts): an IPv4 client seen through an IPv6
+    // socket is that IPv4 client however the address is spelled. Written
+    // in hex it missed the pattern this used, and landed in one bucket with
+    // every other such client and with ::1.
+    const v4 = mappedIpv4(ip);
+    if (v4 !== null) return `ip:${v4}`;
+    const g = ipv6Groups(ip);
+    if (g === null) return `ip:${ip}`;
+    return `ip6:${g.slice(0, 4).map((n) => n.toString(16)).join(':')}::/64`;
 }
 
 /** The limiter's key for an account: the name as typed, case folded, bounded. */
@@ -510,6 +512,52 @@ export function endLoginAttempt(attempt: LoginAttempt, succeeded: boolean): void
         return;
     }
     for (const k of attempt.keys) recordLoginFailure(k);
+}
+
+/**
+ * Finish an attempt that was NEVER JUDGED (2026-11-28, an outside review):
+ * the store could not be asked, so nobody learned whether the password was
+ * right. Its reservation is released and nothing else moves - no failure is
+ * counted, and no success clears anything.
+ *
+ * Both routes ended every attempt in a `finally`, as a failure unless a
+ * user had come back - and checkLogin THROWS when the store refuses or is
+ * away. So while PostgreSQL restarted, each try at signing in was counted as
+ * a wrong password: five of them, by one person or five, and the address
+ * and the account were locked for a minute, doubling. The limiter exists to
+ * count guesses, and a guess that was never looked at is not one.
+ *
+ * An entry that the reservation alone created, and that holds nothing, goes
+ * with it.
+ */
+export function abandonLoginAttempt(attempt: LoginAttempt): void {
+    for (const k of attempt.keys) {
+        const f = failures.get(k);
+        if (!f) continue;
+        f.inFlight = Math.max(0, f.inFlight - 1);
+        if (f.inFlight === 0 && f.count === 0 && f.lockedUntil === 0 && f.lockouts === 0) failures.delete(k);
+    }
+}
+
+/**
+ * Judge a reserved attempt: run `check`, and end the attempt by what it
+ * found - a user is a success, null a failure, and a THROW is neither
+ * (abandonLoginAttempt). The routes ask through this so that "could not be
+ * asked" has one meaning in both, and so tools/test-rate-limit.ts can hold
+ * it without a database.
+ */
+export async function judgeLoginAttempt<T>(
+    attempt: LoginAttempt, check: () => Promise<T | null>,
+): Promise<{ asked: true; user: T | null } | { asked: false; why: string }> {
+    let user: T | null;
+    try {
+        user = await check();
+    } catch (err) {
+        abandonLoginAttempt(attempt);
+        return { asked: false, why: err instanceof Error ? err.message : String(err) };
+    }
+    endLoginAttempt(attempt, user !== null);
+    return { asked: true, user };
 }
 
 export function recordLoginFailure(ip: string): void {

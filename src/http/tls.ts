@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import { HOST_SHAPE } from './respond.ts';
 
 export interface TlsPair { cert: Buffer; key: Buffer; }
 
@@ -64,14 +65,33 @@ export function createWebServer(pair: TlsPair | null, handler: http.RequestListe
         // The Host header already carries the port the client used, which is
         // this port, so the redirect is to the same place over https. No Host
         // (HTTP/1.0) means no way to know where to send them; say so in words.
+        //
+        // ONLY WHAT CAN BE VOUCHED FOR GOES INTO THE LOCATION (2026-11-28, an
+        // outside review). The Host header and the request target were both
+        // written into it as they came: a Host that is not a host (`a b`,
+        // `good@evil`), an empty one, a target in absolute form or beginning
+        // `//` - each made a Location that was nonsense or pointed elsewhere.
+        // The web server beside this one has refused a malformed Host since
+        // 2026-10-01 (HOST_SHAPE); this one had not been taught. The target
+        // is reduced to its path and query, read against a constant base so a
+        // host inside it is ignored.
         const host = req.headers.host;
-        if (host === undefined) {
-            res.writeHead(400, { 'content-type': 'text/plain' });
+        const plain = { 'content-type': 'text/plain', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
+        if (host === undefined || host === '' || !HOST_SHAPE.test(host)) {
+            res.writeHead(400, plain);
             res.end('this port serves https; retry with https:// and a Host header\n');
             return;
         }
-        res.writeHead(301, { location: `https://${host}${req.url ?? '/'}`, 'content-type': 'text/plain' });
-        res.end(`this port serves https - redirecting to https://${host}${req.url ?? '/'}\n`);
+        let target = '/';
+        try {
+            const u = new URL(req.url ?? '/', 'http://localhost');
+            target = `${u.pathname}${u.search}`;
+        } catch { /* a target that does not parse is the front page */ }
+        // One slash: `//host/path` after `https://<host>` would read as a
+        // path, but nothing is lost by not relying on that.
+        target = target.replace(/^\/+/, '/');
+        res.writeHead(301, { ...plain, location: `https://${host}${target}` });
+        res.end(`this port serves https - redirecting to https://${host}${target}\n`);
     });
 
     // PAUSED-MODE READ, NOT once('data'). A 'data' listener puts the socket in
@@ -81,19 +101,24 @@ export function createWebServer(pair: TlsPair | null, handler: http.RequestListe
     // stream's flowing state untouched: the http server's own data listener
     // starts the flow for the redirect branch, and the TLS wrapper reads the
     // unshifted byte from the buffer itself.
-    const dispatch = (socket: net.Socket): void => {
+    const dispatch = (socket: net.Socket, drop: () => void): void => {
         const first = socket.read(1) as Buffer | null;
-        if (first === null) { socket.once('readable', () => dispatch(socket)); return; }
+        if (first === null) { socket.once('readable', () => dispatch(socket, drop)); return; }
+        // The first byte came: the wait for it is over, and its listener goes
+        // with it - left on, it stayed beside whatever timeout the server
+        // that takes the socket sets for itself.
         socket.setTimeout(0);
+        socket.removeListener('timeout', drop);
         socket.unshift(first);
         (first[0] === 0x16 ? secure : redirect).emit('connection', socket);
     };
     const front = net.createServer((socket) => {
         // A client that connects and sends nothing holds a slot for ever;
         // give it 30s and then drop it.
-        socket.setTimeout(30_000, () => socket.destroy());
+        const drop = (): void => { socket.destroy(); };
+        socket.setTimeout(30_000, drop);
         socket.on('error', () => { /* a reset before the first byte is the client's business */ });
-        dispatch(socket);
+        dispatch(socket, drop);
     });
 
     // Closing the front stops new connections; the two servers behind it own

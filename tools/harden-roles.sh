@@ -42,6 +42,53 @@
 
 set -euo pipefail
 
+# THE VERIFICATION'S VERDICT (2026-11-28, an outside review). The check at
+# the end of this script asks the database four things as the application's
+# own role and prints the answers - and that was all it did with them. A
+# line reading "HARDENING DID NOT TAKE" or "pg_dump WILL FAIL ENTIRELY" left
+# the script at exit 0, and the installer then printed "roles hardened and
+# verified" underneath it. This reads what was printed: four answers, none
+# of them one of the failures, or the script fails and says which.
+VERIFY_LINES=4
+VERIFY_FAILURES='THE APPLICATION IS BROKEN|HARDENING DID NOT TAKE|REVOKE DID NOT TAKE|pg_dump WILL FAIL ENTIRELY'
+verdict() {
+    local text="$1" n
+    n="$(printf '%s\n' "$text" | grep -c '[^[:space:]]' || true)"
+    if printf '%s\n' "$text" | grep -Eq "$VERIFY_FAILURES"; then
+        echo "FAILED: the verification above found a fault - $(printf '%s\n' "$text" | grep -E "$VERIFY_FAILURES" | head -1 | sed 's/^ *//')" >&2
+        return 1
+    fi
+    if [ "$n" -lt "$VERIFY_LINES" ]; then
+        echo "FAILED: the verification gave $n answer(s) where it asks $VERIFY_LINES questions - it did not finish" >&2
+        return 1
+    fi
+    return 0
+}
+
+if [ "${1:-}" = "--self-test" ]; then
+    # No database: only the reading of the verification's answers.
+    fails=0
+    t() { # t <want 0|1> <label> <text>
+        local got=0
+        verdict "$3" 2>/dev/null || got=1
+        if [ "$got" = "$1" ]; then echo "  ok   $2"; else echo "  FAIL $2 (verdict $got, wanted $1)"; fails=$((fails + 1)); fi
+    }
+    GOOD='  CAN insert into samples (correct)
+  samples is owned by rscanvas_owner, so rscanvas cannot drop it
+  rscanvas cannot create tables in public
+  can read every table in public, so pg_dump can lock them all'
+    t 0 'four good answers pass' "$GOOD"
+    t 1 'an application that cannot insert fails it' "${GOOD/CAN insert into samples (correct)/CANNOT insert into samples - THE APPLICATION IS BROKEN}"
+    t 1 'a table still owned by the application role fails it' "${GOOD/samples is owned by rscanvas_owner, so rscanvas cannot drop it/samples is still owned by rscanvas - HARDENING DID NOT TAKE}"
+    t 1 'a role that can still create tables fails it' "${GOOD/rscanvas cannot create tables in public/rscanvas CAN still create tables - REVOKE DID NOT TAKE}"
+    t 1 'a table the application cannot read fails it' "${GOOD/can read every table in public, so pg_dump can lock them all/6 table(s) rscanvas CANNOT READ - pg_dump WILL FAIL ENTIRELY: samples_hourly_2026_08}"
+    t 1 'three answers where four are asked fails it' "$(printf '%s\n' "$GOOD" | head -3)"
+    t 1 'no answer at all fails it' ''
+    t 0 'blank lines between the answers do not count against it' "$(printf '%s\n' "$GOOD" | sed 'G')"
+    if [ "$fails" = 0 ]; then echo "PASS - harden-roles verdict self-test"; exit 0; fi
+    echo "FAIL - $fails case(s)"; exit 1
+fi
+
 DB="${1:-}"
 REVERT="${2:-}"
 APP_ROLE="${APP_ROLE:-rscanvas}"
@@ -279,7 +326,7 @@ echo "verifying, because a permission model that has not been tried is a claim:"
 # authentication failed for user rscanvas", with set -e taking the installer
 # down before it reached the service unit. The verification is the last thing
 # that should be undermined by a stronger password.
-PGPASSWORD="${PGPASSWORD:-rscanvas}" psql -q -U "$APP_ROLE" -h localhost -d "$DB" -tAc "
+VERIFIED="$(PGPASSWORD="${PGPASSWORD:-rscanvas}" psql -q -U "$APP_ROLE" -h localhost -d "$DB" -tAc "
     SELECT '  ' || CASE
         WHEN has_table_privilege('$APP_ROLE', 'samples', 'INSERT') THEN 'CAN insert into samples (correct)'
         ELSE 'CANNOT insert into samples - THE APPLICATION IS BROKEN' END;
@@ -311,7 +358,11 @@ PGPASSWORD="${PGPASSWORD:-rscanvas}" psql -q -U "$APP_ROLE" -h localhost -d "$DB
               FROM pg_class c JOIN pg_namespace ns ON ns.oid = c.relnamespace
              WHERE ns.nspname = 'public' AND c.relkind IN ('r','p')
                AND NOT has_table_privilege('$APP_ROLE', c.oid, 'SELECT')) t;
-"
+")"
+printf '%s\n' "$VERIFIED"
+# Read, not only printed (verdict, at the top of this file): a fault here
+# stops the script, and the installer that called it.
+verdict "$VERIFIED"
 
 # The hint must NAME the credential's home, never interpolate a value: when
 # this script is invoked by the installer (the normal path) $ADMIN_PASSWORD
