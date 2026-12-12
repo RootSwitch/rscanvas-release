@@ -1,7 +1,7 @@
 # Known issues, as of 0.1.0-beta.2
 
 Written 2026-09-15 for the first alpha and revised 2026-09-26, 2026-09-28,
-2026-09-30, 2026-10-01, 2026-10-03, 2026-10-08, 2026-10-17, 2026-10-21, 2026-10-23, 2026-10-25, 2026-10-31, 2026-11-08 and 2026-12-10 for the second alpha to the second beta. Everything here is
+2026-09-30, 2026-10-01, 2026-10-03, 2026-10-08, 2026-10-17, 2026-10-21, 2026-10-23, 2026-10-25, 2026-10-31, 2026-11-08, 2026-12-10 and 2026-12-11 for the second alpha to the second beta. Everything here is
 known, and apart from the section that records what was fixed and measured,
 unbuilt; nothing here is hidden behind a feature that pretends to work. Grouped by
 how much it would cost someone using the software. `CHANGELOG.md` lists
@@ -264,9 +264,9 @@ below.
   9300 these were built from does - so a part not normal at add time is
   listed untracked. A supply already dead when the switch was added is not
   watched until it is ticked on the device page.
-- **A switch on Aricent's ISS says less than it seems to** (not yet
-  released). On QNAP's QSW managed switches and other gear built on that
-  software, memory and flash are percentages with no sizes behind them.
+- **A switch on Aricent's ISS says less than it seems to** (beta.2).
+  On QNAP's QSW managed switches and other gear built on that software,
+  memory and flash are percentages with no sizes behind them.
   The temperature is left untracked while it reads exactly its own upper
   limit: the QSW these were built from read 40 against a limit of 40 in
   two walks four months apart, which is the limit read back and not a
@@ -337,6 +337,15 @@ below.
   (alpha.12). The latency chart has one axis, in milliseconds, so an outside
   target's loss is in the chart's heading, the roster pill, the device page
   and the timeline, not drawn as a line of its own.
+- **The round-trip chart can refuse its longer ranges, and mixes in
+  service checks** (found 2026-12-11; a fix is planned for the next
+  release). It reads more of the history than it needs, so at 7 or 30 days
+  it can pass the page's two-second limit and say "store refused
+  (statement-timeout)", most often on a device with many tracked sensors;
+  up to three days draws as usual. On a device with service checks the
+  checks' own response times are drawn into the SNMP line, the worst
+  values most of all. The round-trip figures on the device page leave them
+  out and are right.
 - **A lossy internet target blinks up now and then** (alpha.12). It
   leaves degraded when the last minute lost under 5% of its pings - at most
   one of 30 - so a path losing 15% has a lucky minute about twice in a
@@ -416,8 +425,8 @@ below.
     delivers, and reaches nobody subscribed. The Test button beside the
     route is how to find out. Only a topic the server refuses shows as a
     failure on System, Health.
-- **The daily summary is one email, in plain text, to one list** (not yet
-  released). What it does not do:
+- **The daily summary is one email, in plain text, to one list** (beta.2).
+  What it does not do:
   - **There is one summary for the whole install.** Not one a route, a
     location or a person: everybody on its list reads about every device.
   - **Its time is kept in the zone of the browser that saved it**, shown
@@ -449,8 +458,7 @@ below.
   - **A relay set for the summary alone reads as half-configured.** With
     a relay and no address anywhere for alerts, System, Health says the
     email channel has nobody to tell - which is true of alerts.
-- **The bars on Logs are the search's count, with its limits** (not yet
-  released).
+- **The bars on Logs are the search's count, with its limits** (beta.2).
   - **They count messages stored.** What ingest shed in a flood past its
     ceiling is in neither the bars nor the results.
   - **No count, no bars.** Free text with no device over more than a day
@@ -473,8 +481,7 @@ below.
     your browser is in when it asks. Across a clock change the hour and
     3-hour bars sit an hour off on one side of it; the times shown on
     them are right.
-- **Log lines are counted by the address they come from** (not yet
-  released).
+- **Log lines are counted by the address they come from** (beta.2).
   - **A relay's lines count against the relay**, and devices that share
     an address share a count. A device whose lines arrive from another
     address than the one it is polled at shows none on its page, and a
