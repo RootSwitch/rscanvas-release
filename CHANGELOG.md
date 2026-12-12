@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0-beta.2 - 2026-12-10
+## 0.1.0-beta.2 - 2026-12-11
 
 The second beta: what a season of running the first asked for, all of it
 run on the author's network before it was cut. A daily summary by email;
