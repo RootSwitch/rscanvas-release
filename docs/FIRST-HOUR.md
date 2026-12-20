@@ -87,17 +87,18 @@ is what it serves ("Network", "Servers", "Point of sale").
 How a message leaves is set in `/etc/rscanvas/rscanvas.env`, followed by
 `sudo systemctl restart rscanvas`. Any of the three, or all:
 
-    # email: a relay and a From
+    # email: a relay and a From. The mode is starttls, or tls for port 465,
+    # or none for a plain relay on your own network
     ALERT_SMTP_HOST=smtp.example.net
     ALERT_SMTP_PORT=587
-    ALERT_SMTP_MODE=starttls        # tls for port 465; none for a plain LAN relay
+    ALERT_SMTP_MODE=starttls
     ALERT_SMTP_USER=rscanvas@example.net
     ALERT_SMTP_PASSWORD=...
     ALERT_SMTP_FROM=rscanvas@example.net
 
-    # ntfy
+    # ntfy, with a token if the server needs one
     ALERT_NTFY_SERVER=https://ntfy.sh
-    ALERT_NTFY_TOKEN=...            # if the server needs one
+    ALERT_NTFY_TOKEN=...
 
     # syslog, to a collector of yours
     ALERT_SYSLOG_HOST=10.0.0.20
