@@ -251,10 +251,18 @@ RSCanvas reach it", not "can that site".
       sudo ufw allow from <RSCanvas address> to any port 5201 proto tcp
       sudo ufw allow from <RSCanvas address> to any port 5201 proto udp
 
-  and cap what any client may ask for (`sudo systemctl edit iperf3`, then
-  add `--server-bitrate-limit` to the `ExecStart` line: `1M` if the
-  responder serves voice tests only - a call needs 64 kbps - or the rate
-  your bandwidth tests prove, and no limit for an uncapped one). Add the
+  (`sudo ufw status` must say "active": Ubuntu ships it off, and then these
+  lines guard nothing. Allow SSH before you turn it on.) And cap what any
+  client may ask for, with `sudo systemctl edit iperf3` and these lines, the
+  empty one included, or the service is refused:
+
+      [Service]
+      ExecStart=
+      ExecStart=/usr/bin/iperf3 --server --interval 0 --server-bitrate-limit 1M
+
+  then `sudo systemctl restart iperf3`. `1M` suits a responder for voice
+  tests only (a call needs 64 kbps); otherwise the rate your bandwidth tests
+  prove, and no limit for an uncapped one. Add the
   responder to RSCanvas as a device with ping at least: the MOS takes its
   delay from the device's ping round trip. A responder that requires a
   login is not supported yet.
@@ -371,7 +379,8 @@ everything. The file holds secrets (the database password, the first admin's
 password and `RSCANVAS_SECRET`), is written readable by root only, and
 belongs off the box, wherever your other secrets live. It is small without
 `--full`: a few hundred kilobytes for a small network. Run it daily from
-root's crontab, and copy the file away.
+`/etc/cron.d` (`docs/FIRST-HOUR.md` section 12 has the line), and copy the
+file away.
 
 **It checks its own work.** Every table is counted inside the same database
 snapshot the dump is taken from, and the dump is refused if its contents do
